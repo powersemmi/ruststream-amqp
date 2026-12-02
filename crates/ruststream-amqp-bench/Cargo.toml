@@ -26,7 +26,7 @@ testing = ["ruststream-amqp/testing"]
 [dev-dependencies]
 # The code-cost benchmarks: callgrind and DHAT through gungraun, whose runner `just bench-code`
 # installs at the same release.
-gungraun = "=0.20.0"
+gungraun = "=0.20.1"
 ruststream-amqp.workspace = true
 ruststream = { workspace = true, features = ["macros", "json"] }
 fe2o3-amqp.workspace = true
