@@ -15,7 +15,7 @@ use ruststream::{
 #[cfg(feature = "asyncapi")]
 use crate::bindings;
 
-use crate::broker::{AmqpCore, ConnectedAmqpBroker, CoreCell, Link, SenderLink};
+use crate::broker::{AmqpCore, ConnectedAmqpBroker, CoreCell, Link};
 use crate::error::{AmqpError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process;
@@ -23,9 +23,13 @@ use crate::message::{
     AmqpMessage, Read, Refused, fill, framed, keep, payload_from_body, read_amqp, to_amqp_message,
 };
 use crate::publish_step::AmqpPublishOptions;
+use crate::sender_links::SenderLink;
 
 /// Publishes messages to `AMQP` addresses, one sender link per address, attached lazily on the
 /// shared publisher session.
+///
+/// The connection keeps up to 128 sender links; past that it closes the least recently used idle
+/// one, and a later publish to its address attaches it again.
 ///
 /// Buildable before `connect` (it resolves the connection through the broker's shared cell) and
 /// usable until `shutdown`; afterwards every publish reports

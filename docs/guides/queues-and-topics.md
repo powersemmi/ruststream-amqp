@@ -117,7 +117,7 @@ A bare `#[subscriber("order-events::ledger")]` does the same.
 </Tabs>
 
 `.out_reply(Publish)` names the publisher of the replies, [`AmqpPublish`](../components/publishing/index.md) under its [prelude](../components/broker/prelude.md) name.
-A publish attaches a sender link to the reply's address on first use and keeps it.
+A publish attaches a sender link to the reply's address on first use and reuses it while the connection keeps it, up to 128 links.
 A message the broker refuses fails the publish with [`AmqpError::PublishNotAccepted`](../components/broker/errors.md).
 
 ## Headers and other clients

@@ -37,7 +37,7 @@ export const words = {
 
 本 crate 在 [`fe2o3-amqp`](https://docs.rs/fe2o3-amqp/0.18.2/fe2o3_amqp/) 之上实现核心的 Broker trait。它上面的运行时对每个 Broker 都相同。AMQP 1.0 特有的一切都在本 crate 里：[地址描述符](../components/subscriptions/index.md)、[ack 的含义](../components/settlement/index.md)、[重试副本发往何处](../components/settlement/retry-after.md)，以及[事务如何发布](../components/transactions/index.md)。
 
-已连接的 Broker 持有一个连接。它的[发布者](../components/publishing/index.md)共用一个会话。向某个地址的第一次发布会附加一条发送链路，此后发往该地址的每次发布都复用它。这些链路归连接所有，因此关闭时可以逐条关闭它们，并等待 Broker 的应答。每个订阅开启一个属于自己的会话，并在其上附加一条接收链路。
+已连接的 Broker 持有一个连接。它的[发布者](../components/publishing/index.md)共用一个会话。向某个地址的第一次发布会附加一条发送链路，此后发往该地址的每次发布都复用它。连接最多保留 128 条这样的链路，超出时关闭最久未使用的空闲链路。这些链路归连接所有，因此关闭时可以逐条关闭它们，并等待 Broker 的应答。每个订阅开启一个属于自己的会话，并在其上附加一条接收链路。
 
 订阅及其会话都在 Broker 建立连接时所在的运行时上启动，不管由哪个线程打开它们。因此，在独立线程上运行的处理器不会把连接的任何部分留在那个线程上。
 
