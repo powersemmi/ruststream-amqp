@@ -51,7 +51,9 @@ jobs:
               - 'rust-toolchain.toml'
               - 'rustfmt.toml'
               - '.github/workflows/ci.yml'
-              # The live job's stand: the TLS listeners and the certificates they use.
+              # The live job's recipe and stand: the broker, its TLS listeners and certificates.
+              - 'justfile'
+              - 'docker-compose.test.yml'
               - 'stand/**'
               - 'scripts/stand_tls_certs.sh'
             docs:
@@ -359,27 +361,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Generate the stand's TLS certificates
-        run: scripts/stand_tls_certs.sh "$GITHUB_WORKSPACE/.stand-tls"
-
-      - name: Start ActiveMQ Artemis
-        run: |
-          docker run -d --name artemis \
-            -p 127.0.0.1:5672:5672 \
-            -p 127.0.0.1:5671:5671 \
-            -p 127.0.0.1:5673:5673 \
-            -e ARTEMIS_USER=artemis \
-            -e ARTEMIS_PASSWORD=artemis \
-            -v "$GITHUB_WORKSPACE/stand/artemis:/var/lib/artemis-instance/etc-override:ro" \
-            -v "$GITHUB_WORKSPACE/.stand-tls:/tls:ro" \
-            apache/activemq-artemis:latest-alpine
-
-      - name: Wait for Artemis
-        timeout-minutes: 2
-        run: |
-          timeout 90 bash -c 'until docker logs artemis 2>&1 | grep -q "AMQ221007"; do sleep 1; done'
-          docker logs artemis | tail -5
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -389,24 +370,16 @@ jobs:
           # Saved from main only: a pull request reuses main's cache and never replaces it.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # RUSTSTREAM_REQUIRE_LIVE is this job's contract with the suites: a broker is up, so a test
-      # that skips is a defect rather than a convenience. Without it a live test returns before
-      # its first assertion and reports ok, which reads exactly like a run that did the work.
-      - name: Run integration + conformance against Artemis
-        env:
-          AMQP_TEST_URL: amqp://artemis:artemis@127.0.0.1:5672
-          AMQP_TEST_TLS_URL: amqps://localhost:5671
-          AMQP_TEST_TLS_PLAIN_URL: amqps://artemis:artemis@localhost:5673
-          AMQP_TEST_TLS_DIR: ${{ github.workspace }}/.stand-tls
-          RUSTSTREAM_REQUIRE_LIVE: "1"
-        run: >-
-          cargo test -p ruststream-amqp --all-features --test suite --
-          integration_amqp:: conformance_amqp:: live_descriptor:: live_retry:: live_shutdown::
-          tls:: --test-threads=1
+      - name: Install just
+        uses: taiki-e/install-action@v2.91.2
+        with:
+          tool: just
 
-      - name: Cleanup
-        if: always()
-        run: docker rm -f artemis
+      # The recipe sets RUSTSTREAM_REQUIRE_LIVE: with a broker up, a test that skips is a defect,
+      # because a live test that returns early reports ok.
+      - name: Run integration + conformance against Artemis
+        timeout-minutes: 30
+        run: just test-brokers
 
   docs:
     name: Build site
