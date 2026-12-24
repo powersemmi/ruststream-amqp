@@ -118,7 +118,7 @@ docker compose exec artemis /opt/activemq-artemis/bin/artemis queue create \
 </Tabs>
 
 `.out_reply(Publish)` 指明回复的发布者，即 [prelude](../components/broker/prelude.md) 中名为 `Publish` 的 [`AmqpPublish`](../components/publishing/index.md)。
-发布在第一次使用时向回复的地址附加一条发送链路，并一直保留它。
+发布在第一次使用时向回复的地址附加一条发送链路，并在连接保留它期间重复使用（最多 128 条链路）。
 Broker 拒收的消息会让发布返回 [`AmqpError::PublishNotAccepted`](../components/broker/errors.md) 错误。
 
 ## 消息头与其他客户端 {/* #headers-and-other-clients */}

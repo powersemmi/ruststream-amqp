@@ -22,7 +22,7 @@ Each subscription then begins a session of its own and attaches a receiver link 
 AMQP counts flow control per session, so a slow subscription holds back neither the publishers nor another subscription.
 An attach the broker refuses fails startup with [`AmqpError::Attach`](api:ruststream_amqp::AmqpError::Attach), which names the address.
 An empty address fails with [`AmqpError::InvalidAddress`](api:ruststream_amqp::AmqpError::InvalidAddress) before any I/O.
-A publisher attaches its sender link to an address on the first publish there, and every later publish to the address reuses that link.
+A publisher attaches its sender link to an address on the first publish there, and every later publish to the address reuses that link. The connection keeps up to 128 of these links and closes the least recently used idle one past that.
 
 A [`TestApp`](../testing/index.md) test connects in process and reads the URL as the connect reads it.
 A scheme other than `amqp` or `amqps`, a URL without a host, or `amqps` without a TLS feature fails startup in a test as in production.

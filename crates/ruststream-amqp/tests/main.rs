@@ -12,6 +12,7 @@ mod live_headers;
 mod live_request_reply;
 mod live_retry;
 mod live_runtime;
+mod live_sender_links;
 mod live_settlement;
 mod live_shutdown;
 mod owned_transactions;

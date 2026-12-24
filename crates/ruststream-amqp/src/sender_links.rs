@@ -1,0 +1,256 @@
+//! The sender links a connection keeps: a bounded cache which closes the least recently used idle
+//! one.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+use fe2o3_amqp::Sender;
+use tokio::runtime::Handle;
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+
+use crate::error::{AmqpError, box_err};
+
+/// How many sender links stay attached for later publishes.
+// Why bounded, and why this low: a server limits the links of a session (`RabbitMQ` allows 256 by
+// default), and the shared session also carries the reply receivers and the transaction control
+// links. A service that publishes to more steady addresses than this still works, it re-attaches.
+const MAX_SENDER_LINKS: usize = 128;
+
+/// One sender link on the shared publisher session, held in a slot the connection can empty.
+///
+/// Why the slot, and why the connection owns the link at all: the client detaches a link from
+/// its `Drop`, which cannot await, so a dropped link only queues its closing detach. The cache
+/// closes a link it evicts, and shutdown closes every link it still holds before it ends the
+/// session carrying them; both wait for the peer's answer, and that takes the link itself rather
+/// than a handle that may already be gone. Emptying the slot hands the link to `close`, which
+/// awaits that answer, and leaves a publish that raced the teardown with an empty slot to report
+/// `NotConnected` against rather than a link the peer has already forgotten.
+pub(crate) struct SenderLink(Mutex<Option<Sender>>);
+
+impl SenderLink {
+    pub(crate) fn new(sender: Sender) -> Self {
+        Self(Mutex::new(Some(sender)))
+    }
+
+    /// Runs `f` against the live link, or reports [`AmqpError::NotConnected`] once it is closed.
+    // The guard intentionally spans the call: one link cannot carry two transfers at once, so
+    // serialising publishers on the slot is the point rather than an oversight.
+    #[allow(clippy::significant_drop_tightening)]
+    pub(crate) async fn with<F, T>(&self, f: F) -> Result<T, AmqpError>
+    where
+        F: AsyncFnOnce(&mut Sender) -> Result<T, AmqpError>,
+    {
+        let mut slot = self.0.lock().await;
+        let sender = slot.as_mut().ok_or(AmqpError::NotConnected)?;
+        f(sender).await
+    }
+
+    async fn close(&self, address: &str) -> Result<(), AmqpError> {
+        // Take the link out under the lock and close it outside: a publish that races the
+        // teardown then finds an empty slot instead of waiting on the close.
+        let taken = {
+            let mut slot = self.0.lock().await;
+            slot.take()
+        };
+        let Some(sender) = taken else {
+            return Ok(());
+        };
+        sender.close().await.map_err(|e| AmqpError::Detach {
+            address: address.to_owned(),
+            source: box_err(e),
+        })
+    }
+}
+
+impl fmt::Debug for SenderLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SenderLink").finish_non_exhaustive()
+    }
+}
+
+struct Cached {
+    link: Arc<SenderLink>,
+    last_used: u64,
+}
+
+/// The sender links of one connection, one per address.
+#[derive(Default)]
+pub(crate) struct SenderLinks {
+    links: HashMap<String, Cached>,
+    uses: u64,
+    /// The closes of evicted links still waiting for the peer's answer.
+    closing: JoinSet<()>,
+}
+
+impl SenderLinks {
+    /// The link attached for `address`, marked as just used.
+    pub(crate) fn get(&mut self, address: &str) -> Option<Arc<SenderLink>> {
+        let cached = self.links.get_mut(address)?;
+        self.uses += 1;
+        cached.last_used = self.uses;
+        Some(Arc::clone(&cached.link))
+    }
+
+    /// Keeps `link` for `address` and closes, on `runtime`, the idle links that no longer fit.
+    ///
+    /// A close runs in a task of its own: a publish must not pay its round trip, and a cancelled
+    /// publish must not cancel it half way, which would leave the peer's detach to a session that
+    /// cannot route it.
+    pub(crate) fn insert(
+        &mut self,
+        address: &str,
+        link: SenderLink,
+        runtime: &Handle,
+    ) -> Arc<SenderLink> {
+        self.uses += 1;
+        let link = Arc::new(link);
+        let cached = Cached {
+            link: Arc::clone(&link),
+            last_used: self.uses,
+        };
+        self.links.insert(address.to_owned(), cached);
+        // The clone returned below is already held, so the new link is never the victim.
+        while let Some((address, idle)) = self.take_excess() {
+            while self.closing.try_join_next().is_some() {}
+            self.closing.spawn_on(
+                async move {
+                    // A private reply address is often gone by now, so nobody has to act on this.
+                    if let Err(err) = idle.close(&address).await {
+                        tracing::debug!(%address, error = %err, "amqp sender detach failed");
+                    }
+                },
+                runtime,
+            );
+        }
+        link
+    }
+
+    /// Removes the least recently used idle link while more than the maximum are kept.
+    fn take_excess(&mut self) -> Option<(String, Arc<SenderLink>)> {
+        if self.links.len() <= MAX_SENDER_LINKS {
+            return None;
+        }
+        // Clones are handed out only through `&mut self`, so a count of one means that no
+        // publisher holds the link and none can get it while it is being removed.
+        let address = self
+            .links
+            .iter()
+            .filter(|(_, cached)| Arc::strong_count(&cached.link) == 1)
+            .min_by_key(|(_, cached)| cached.last_used)
+            .map(|(address, _)| address.clone())?;
+        self.links
+            .remove_entry(&address)
+            .map(|(address, cached)| (address, cached.link))
+    }
+
+    /// Closes every link, reporting the first failure once all of them have been attempted, and
+    /// waits for the closes already in progress.
+    pub(crate) async fn close(mut self) -> Result<(), AmqpError> {
+        let mut first_error = None;
+        for (address, cached) in self.links {
+            if let Err(err) = cached.link.close(&address).await {
+                first_error.get_or_insert(err);
+            }
+        }
+        while self.closing.join_next().await.is_some() {}
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A link with nothing attached, which needs no server and closes at once.
+    fn detached() -> SenderLink {
+        SenderLink(Mutex::new(None))
+    }
+
+    fn add(links: &mut SenderLinks, address: &str) -> Arc<SenderLink> {
+        links.insert(address, detached(), &Handle::current())
+    }
+
+    fn address(index: usize) -> String {
+        format!("address-{index}")
+    }
+
+    /// A cache holding exactly the maximum, `address-0` the least recently used.
+    fn full() -> SenderLinks {
+        let mut links = SenderLinks::default();
+        for index in 0..MAX_SENDER_LINKS {
+            add(&mut links, &address(index));
+        }
+        links
+    }
+
+    fn kept(links: &SenderLinks, index: usize) -> bool {
+        links.links.contains_key(&address(index))
+    }
+
+    #[tokio::test]
+    async fn the_least_recently_used_link_goes_first() {
+        let mut links = full();
+
+        add(&mut links, "one-more");
+
+        assert_eq!(links.links.len(), MAX_SENDER_LINKS);
+        assert!(!kept(&links, 0));
+        assert!(kept(&links, 1));
+        assert!(links.links.contains_key("one-more"));
+    }
+
+    #[tokio::test]
+    async fn a_use_keeps_a_link_longer() {
+        let mut links = full();
+
+        assert!(links.get(&address(0)).is_some());
+        add(&mut links, "one-more");
+
+        assert!(kept(&links, 0));
+        assert!(!kept(&links, 1));
+    }
+
+    #[tokio::test]
+    async fn a_link_a_publisher_holds_is_never_closed() {
+        let mut links = SenderLinks::default();
+        let held: Vec<_> = (0..MAX_SENDER_LINKS)
+            .map(|index| add(&mut links, &address(index)))
+            .collect();
+
+        let newest = add(&mut links, "one-more");
+
+        assert_eq!(links.links.len(), MAX_SENDER_LINKS + 1);
+        assert!((0..MAX_SENDER_LINKS).all(|index| kept(&links, index)));
+        drop((held, newest));
+    }
+
+    #[tokio::test]
+    async fn an_idle_link_goes_before_an_older_one_in_use() {
+        let mut links = full();
+        let oldest = links.links[&address(0)].link.clone();
+
+        add(&mut links, "one-more");
+
+        assert!(kept(&links, 0));
+        assert!(!kept(&links, 1));
+        drop(oldest);
+    }
+
+    #[tokio::test]
+    async fn released_links_bring_the_cache_back_to_the_maximum() {
+        let mut links = SenderLinks::default();
+        let held: Vec<_> = (0..MAX_SENDER_LINKS + 3)
+            .map(|index| add(&mut links, &address(index)))
+            .collect();
+        assert_eq!(links.links.len(), MAX_SENDER_LINKS + 3);
+
+        drop(held);
+        add(&mut links, "one-more");
+
+        assert_eq!(links.links.len(), MAX_SENDER_LINKS);
+        assert!((0..4).all(|index| !kept(&links, index)));
+        assert!(kept(&links, 4));
+    }
+}

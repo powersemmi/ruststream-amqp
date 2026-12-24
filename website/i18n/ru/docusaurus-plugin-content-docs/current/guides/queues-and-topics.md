@@ -118,7 +118,7 @@ docker compose exec artemis /opt/activemq-artemis/bin/artemis queue create \
 </Tabs>
 
 `.out_reply(Publish)` называет издателя ответов - [`AmqpPublish`](../components/publishing/index.md) под именем из [прелюдии](../components/broker/prelude.md).
-При первой публикации издатель присоединяет связь отправителя к адресу ответа и дальше держит её.
+При первой публикации издатель присоединяет связь отправителя к адресу ответа и пользуется ей, пока соединение держит эту связь (не больше 128 связей).
 Если брокер отказывается принять сообщение, публикация возвращает ошибку [`AmqpError::PublishNotAccepted`](../components/broker/errors.md).
 
 ## Заголовки и другие клиенты {/* #headers-and-other-clients */}

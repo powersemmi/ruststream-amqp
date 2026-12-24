@@ -16,7 +16,7 @@ The policy holds no connection; the runtime pairs it with the connected broker a
 It is also the broker's default policy, so a reply registration that names no policy publishes through it.
 
 The publishers share one `AMQP` session.
-A sender link is attached to an address on its first publish and kept for the next ones.
+A sender link is attached to an address on its first publish and kept for the next ones. The connection keeps up to 128 links and closes the least recently used idle one past that.
 Each publish waits for the broker's outcome of the transfer.
 An `accepted` outcome completes it; `rejected`, `released` or `modified` fails it with the address and the outcome, so a refusal never passes as sent.
 

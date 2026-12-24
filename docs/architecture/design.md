@@ -46,8 +46,9 @@ every broker. What is particular to AMQP 1.0 is in this crate: the
 
 A connected broker holds one connection. Its [publishers](../components/publishing/index.md) share
 one session, and the first publish to an address attaches a sender link that every later publish to
-that address reuses. The connection owns those links, so a shutdown can close each one and wait for
-the broker's answer. Each subscription begins a session of its own and attaches one receiver link on
+that address reuses. The connection keeps up to 128 of them and closes the least recently used idle
+one past that. It owns those links, so a shutdown can close each one and wait for the broker's
+answer. Each subscription begins a session of its own and attaches one receiver link on
 it.
 
 Subscriptions and their sessions start on the runtime the broker connected on, whichever thread

@@ -12,10 +12,12 @@
     allow(clippy::infallible_destructuring_match)
 )]
 
+#[cfg(feature = "testing")]
 use std::collections::HashMap;
 use std::fmt;
 #[cfg(feature = "testing")]
 use std::future::{Future, ready};
+use std::mem;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
@@ -49,6 +51,7 @@ use crate::error::{AmqpError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process::{self, Bus};
 use crate::publisher::{AmqpPublish, AmqpPublisher};
+use crate::sender_links::{SenderLink, SenderLinks};
 use crate::subscriber::AmqpSubscriber;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 use crate::tls::{self, Tls};
@@ -96,10 +99,9 @@ pub(crate) struct AmqpCore {
     /// The shared session publishers attach their links on. Subscriptions get their own session
     /// each, so one slow consumer cannot exhaust the shared flow window.
     pub(crate) session: Mutex<SessionHandle<()>>,
-    /// The sender links attached on that session, one per address, owned here rather than by the
-    /// publisher handle that attached them. See [`SenderLink`] for why the connection has to own
-    /// them.
-    senders: Mutex<HashMap<String, Arc<SenderLink>>>,
+    /// The sender links attached on that session, owned here rather than by the publisher handle
+    /// that attached them. See [`SenderLink`] for why the connection has to own them.
+    senders: Mutex<SenderLinks>,
     /// The pump tasks of the subscriptions on this connection, each ending a session of its own.
     pub(crate) pumps: Pumps,
     pub(crate) closed: AtomicBool,
@@ -121,34 +123,28 @@ impl AmqpCore {
     }
 
     /// The sender link for `address`, attached on first use and shared by every publisher on this
-    /// connection.
+    /// connection for as long as the cache keeps it.
     // The map guard intentionally spans the attach so two callers cannot race a double-attach
     // for the same address.
     #[allow(clippy::significant_drop_tightening)]
     pub(crate) async fn sender_for(&self, address: &str) -> Result<Arc<SenderLink>, AmqpError> {
         let mut senders = self.senders.lock().await;
         if let Some(link) = senders.get(address) {
-            return Ok(Arc::clone(link));
+            return Ok(link);
         }
+        // Checked again under the lock: shutdown drains the cache under it, and a link attached
+        // afterwards would never be closed.
+        self.ensure_open()?;
         let sender = ConnectedAmqpBroker::attach_sender(self, address).await?;
-        let link = Arc::new(SenderLink(Mutex::new(Some(sender))));
-        senders.insert(address.to_owned(), Arc::clone(&link));
-        Ok(link)
+        Ok(senders.insert(address, SenderLink::new(sender), &self.runtime))
     }
 
-    /// Closes every attached sender link, reporting the first failure once all of them have been
+    /// Closes the sender links, reporting the first failure once all of them have been
     /// attempted. Runs before the session ends, because the peer answers each close with a detach
     /// the session still has to route.
     async fn close_senders(&self) -> Result<(), AmqpError> {
-        let links: Vec<(String, Arc<SenderLink>)> =
-            self.senders.lock().await.drain().collect::<Vec<_>>();
-        let mut first_error = None;
-        for (address, link) in links {
-            if let Err(err) = link.close(&address).await {
-                first_error.get_or_insert(err);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
+        let senders = mem::take(&mut *self.senders.lock().await);
+        senders.close().await
     }
 
     /// Closes the connection, which takes the proof that no subscription session is still ending:
@@ -262,54 +258,6 @@ impl Pumps {
         // Every guard is a sender; the channel reports its end once the last one is dropped.
         let _ = self.ended.lock().await.recv().await;
         SessionsEnded(())
-    }
-}
-
-/// One sender link on the shared publisher session, held in a slot the connection can empty.
-///
-/// Why the slot, and why the connection owns the link at all: the client detaches a link from
-/// its `Drop`, which cannot await, so a dropped link only queues its closing detach. Shutdown
-/// closes every link and waits for the peer's answer before it ends the session carrying them,
-/// and that takes the link itself rather than a handle that may already be gone. Emptying the
-/// slot hands the link to `close`, which awaits that answer, and leaves a publish that raced the
-/// teardown with an empty slot to report `NotConnected` against rather than a link the peer has
-/// already forgotten.
-pub(crate) struct SenderLink(Mutex<Option<Sender>>);
-
-impl SenderLink {
-    /// Runs `f` against the live link, or reports [`AmqpError::NotConnected`] once it is closed.
-    // The guard intentionally spans the call: one link cannot carry two transfers at once, so
-    // serialising publishers on the slot is the point rather than an oversight.
-    #[allow(clippy::significant_drop_tightening)]
-    pub(crate) async fn with<F, T>(&self, f: F) -> Result<T, AmqpError>
-    where
-        F: AsyncFnOnce(&mut Sender) -> Result<T, AmqpError>,
-    {
-        let mut slot = self.0.lock().await;
-        let sender = slot.as_mut().ok_or(AmqpError::NotConnected)?;
-        f(sender).await
-    }
-
-    async fn close(&self, address: &str) -> Result<(), AmqpError> {
-        // Take the link out under the lock and close it outside: a publish that races the
-        // teardown then finds an empty slot instead of waiting on the close.
-        let taken = {
-            let mut slot = self.0.lock().await;
-            slot.take()
-        };
-        let Some(sender) = taken else {
-            return Ok(());
-        };
-        sender.close().await.map_err(|e| AmqpError::Detach {
-            address: address.to_owned(),
-            source: box_err(e),
-        })
-    }
-}
-
-impl fmt::Debug for SenderLink {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SenderLink").finish_non_exhaustive()
     }
 }
 
@@ -613,7 +561,7 @@ impl Broker for AmqpBroker {
                 Ok::<_, AmqpError>(Link::Amqp(Arc::new(AmqpCore {
                     conn: Mutex::new(conn),
                     session: Mutex::new(session),
-                    senders: Mutex::new(HashMap::new()),
+                    senders: Mutex::default(),
                     pumps: Pumps::new(),
                     closed: AtomicBool::new(false),
                     container_id,
