@@ -133,12 +133,7 @@ pub(crate) async fn send_message(
     message: Message<Data>,
 ) -> Result<(), AmqpError> {
     let outcome = link
-        .with(async |sender| {
-            sender.send(message).await.map_err(|e| AmqpError::Publish {
-                address: address.to_owned(),
-                source: box_err(e),
-            })
-        })
+        .send(address, async |sender| Ok(sender.send(message).await?))
         .await?;
     accepted(outcome, address)
 }

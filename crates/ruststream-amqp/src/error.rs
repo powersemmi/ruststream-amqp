@@ -37,7 +37,8 @@ pub enum AmqpError {
         source: Box<dyn StdError + Send + Sync>,
     },
 
-    /// The transport failed while sending a message.
+    /// The transport failed while sending a message: the connection or its session ended, or the
+    /// peer detached the link. The message may have reached the broker all the same.
     #[error("amqp publish error to '{address}': {source}")]
     Publish {
         /// The address the message was published to.

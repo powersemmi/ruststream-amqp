@@ -19,11 +19,10 @@ use std::fmt;
 use std::future::{Future, ready};
 use std::sync::Arc;
 
+use fe2o3_amqp::link::{ErrorRecovery, LinkStateError};
 use fe2o3_amqp::transaction::{
-    Controller, OwnedTransaction, TransactionDischarge, TransactionPosting,
+    OwnedTransaction, PostError, TransactionDischarge, TransactionPosting,
 };
-use fe2o3_amqp_types::definitions::SenderSettleMode;
-use fe2o3_amqp_types::transaction::Coordinator;
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
@@ -35,11 +34,13 @@ use crate::bindings;
 use tokio::sync::Mutex;
 
 use crate::broker::{AmqpCore, ConnectedAmqpBroker, Link};
-use crate::error::{AmqpError, box_err};
+use crate::error::AmqpError;
 #[cfg(feature = "testing")]
 use crate::in_process::TxnBuffer;
 use crate::message::{fill, framed, keep};
 use crate::publisher::accepted;
+use crate::sender_links::SendFailure;
+use crate::session::{Ended, reason};
 
 mod owned;
 
@@ -189,7 +190,7 @@ const _: () = assert!(size_of::<Transport>() == size_of::<AmqpTxn>());
 /// The live state: the connection, and the broker-side transaction open on it.
 struct AmqpTxn {
     core: Arc<AmqpCore>,
-    txn: Mutex<Option<OwnedTransaction>>,
+    txn: Mutex<Option<Declaration>>,
 }
 
 impl fmt::Debug for AmqpTxnPublisher {
@@ -230,13 +231,8 @@ impl Publisher for AmqpTxnPublisher {
         let txn = live.txn.lock().await;
         if let Some(txn) = txn.as_ref() {
             let outcome = sender
-                .with(async |sender| {
-                    txn.post(sender, message)
-                        .await
-                        .map_err(|e| AmqpError::Publish {
-                            address: address.to_owned(),
-                            source: box_err(e),
-                        })
+                .send(address, async |sender| {
+                    txn.txn.post(sender, message).await.map_err(post_failure)
                 })
                 .await?;
             Ok(accepted(outcome, address)?)
@@ -247,34 +243,68 @@ impl Publisher for AmqpTxnPublisher {
     }
 }
 
+/// A transaction the broker has declared, with the word of its session's end.
+struct Declaration {
+    txn: OwnedTransaction,
+    ended: Ended,
+}
+
+impl Declaration {
+    async fn commit(mut self) -> Result<(), AmqpError> {
+        until_ended(self.txn.commit(), &mut self.ended).await
+    }
+
+    async fn rollback(mut self) -> Result<(), AmqpError> {
+        until_ended(self.txn.rollback(), &mut self.ended).await
+    }
+}
+
+/// Runs a round trip on a control link until the broker answers or the session ends.
+async fn until_ended<T, E>(
+    call: impl Future<Output = Result<T, E>>,
+    ended: &mut Ended,
+) -> Result<T, AmqpError>
+where
+    E: fmt::Display,
+{
+    tokio::select! {
+        biased;
+        answer = call => answer.map_err(|e| AmqpError::Transaction(e.to_string())),
+        ended = ended => Err(AmqpError::Transaction(
+            LinkStateError::SessionStopped(reason(ended)).to_string(),
+        )),
+    }
+}
+
+/// Why a post failed, and whether the link it went over is gone with it.
+fn post_failure(error: PostError) -> SendFailure {
+    let recovery = match &error {
+        PostError::LinkStateError(e) => e.recovery(),
+        PostError::Detached(e) => e.recovery(),
+        _ => ErrorRecovery::UseLink,
+    };
+    SendFailure::new(error, recovery)
+}
+
 /// Declares a broker-side transaction on a control link of its own, which the transaction owns
 /// and closes when it is discharged.
-async fn declare(core: &AmqpCore) -> Result<OwnedTransaction, AmqpError> {
-    // The session lock covers the attach alone: the declare runs on the control link, so the
-    // round trip does not hold up the publishers and the other transactions on this session.
-    let controller = {
-        let mut session = core.session.lock().await;
-        // The control link is attached with snd-settle-mode Mixed rather than through
-        // `OwnedTransaction::declare`, which hardcodes Unsettled: the client requires the broker
-        // to echo the mode verbatim, and ActiveMQ Artemis answers Mixed. Declare and discharge
-        // transfers are still sent unsettled per transfer, as the spec requires.
-        Controller::builder()
-            .name(core.link_name("txn"))
-            .coordinator(Coordinator::default())
-            .sender_settle_mode(SenderSettleMode::Mixed)
-            .attach(&mut session)
-            .await
-            .map_err(|e| AmqpError::Transaction(e.to_string()))?
-    };
-    let mut txn = OwnedTransaction::declare_with_controller(controller, None)
+async fn declare(core: &AmqpCore) -> Result<Declaration, AmqpError> {
+    let (controller, mut ended) = core
+        .session
+        .attach_controller(core.link_name("txn"))
         .await
         .map_err(|e| AmqpError::Transaction(e.to_string()))?;
+    let mut txn = until_ended(
+        OwnedTransaction::declare_with_controller(controller, None),
+        &mut ended,
+    )
+    .await?;
     // The client rolls back a transaction dropped undischarged from its destructor, waiting on
     // the outcome with a blocking sleep of up to seconds, on whichever runtime thread drops it.
     // Here that happens when a discharge failed and no outcome comes, or when a publisher goes
     // away holding an open transaction, so the rollback is sent without the wait.
     txn.set_rollback_on_drop_trials(0);
-    Ok(txn)
+    Ok(Declaration { txn, ended })
 }
 
 impl TransactionalPublisher for AmqpTxnPublisher {
@@ -310,9 +340,7 @@ impl TransactionalPublisher for AmqpTxnPublisher {
         })?;
         // A failed discharge has still consumed the transaction: the slot stays empty and the
         // next begin_transaction starts fresh, so the handle never wedges.
-        txn.commit()
-            .await
-            .map_err(|e| AmqpError::Transaction(e.to_string()))
+        txn.commit().await
     }
 
     async fn abort(&self) -> Result<(), Self::Error> {
@@ -324,8 +352,6 @@ impl TransactionalPublisher for AmqpTxnPublisher {
         let txn = live.txn.lock().await.take().ok_or_else(|| {
             AmqpError::Transaction("no transaction is open on this publisher".into())
         })?;
-        txn.rollback()
-            .await
-            .map_err(|e| AmqpError::Transaction(e.to_string()))
+        txn.rollback().await
     }
 }

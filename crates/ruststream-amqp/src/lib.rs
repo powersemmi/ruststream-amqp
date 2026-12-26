@@ -15,6 +15,7 @@ pub mod prelude;
 mod publish_step;
 mod publisher;
 mod sender_links;
+mod session;
 mod settle;
 mod subscriber;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]

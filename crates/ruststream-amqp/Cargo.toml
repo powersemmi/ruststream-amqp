@@ -85,7 +85,7 @@ serde = { version = "1", features = ["derive"] }
 ruststream-example-suite = { git = "https://github.com/powersemmi/ruststream", branch = "main" }
 # Reads back the generated AsyncAPI document the binding cases assert on.
 serde_json = "1"
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 
 [[test]]
 name = "suite"
