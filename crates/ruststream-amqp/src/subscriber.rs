@@ -22,9 +22,10 @@ use fe2o3_amqp_types::messaging::{Body, Modified};
 use fe2o3_amqp_types::primitives::Value;
 use ruststream::{AckError, BatchStream, BatchSubscriber, BufferedSubscriber, Subscriber};
 use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
 
 use crate::address::AmqpAddress;
-use crate::broker::{AmqpCore, PumpGuard, is_at_most_once, source_for};
+use crate::broker::{AmqpCore, CLOSE_LIMIT, PumpGuard, is_at_most_once, source_for};
 use crate::error::{AmqpError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process::BusDeliveries;
@@ -315,14 +316,26 @@ async fn pump(mut p: Pump) {
         }
     }
 
-    if !fatal && let Err((_, err)) = p.receiver.detach().await {
-        tracing::debug!(address = %p.address, error = %err, "amqp receiver detach failed");
-    }
-    if let Err(err) = p.session.end().await {
-        tracing::debug!(address = %p.address, error = %err, "amqp session end failed");
-    }
+    close(p.receiver, &mut p.session, fatal, &p.address).await;
     // Only now may the connection close.
     drop(p.guard);
+}
+
+/// Detaches the receiver, unless its link has failed already, and ends the subscription's
+/// session, waiting for the peer no longer than [`CLOSE_LIMIT`].
+async fn close(receiver: FeReceiver, session: &mut SessionHandle<()>, failed: bool, address: &str) {
+    let closing = async {
+        if !failed && let Err((_, err)) = receiver.detach().await {
+            tracing::debug!(%address, error = %err, "amqp receiver detach failed");
+        }
+        if let Err(err) = session.end().await {
+            tracing::debug!(%address, error = %err, "amqp session end failed");
+        }
+    };
+    if timeout(CLOSE_LIMIT, closing).await.is_err() {
+        // Dropping the session asks the peer to end it without waiting for the answer.
+        tracing::warn!(%address, "amqp subscription did not close in time");
+    }
 }
 
 /// Resolves once the connection shuts down, or once it is gone altogether.

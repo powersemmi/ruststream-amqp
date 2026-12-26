@@ -4,12 +4,14 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until};
 use url::Url;
 
 const ATTACH: u8 = 0x12;
@@ -17,6 +19,13 @@ const TRANSFER: u8 = 0x14;
 const DISPOSITION: u8 = 0x15;
 const DETACH: u8 = 0x16;
 const END: u8 = 0x17;
+/// An empty frame, which a client only takes as a sign of life.
+const HEARTBEAT: [u8; 8] = [0, 0, 0, 8, 2, 0, 0, 0];
+/// A performative AMQP does not define, so the client that reads it gives the connection up.
+const GARBAGE: [u8; 12] = [0, 0, 0, 12, 2, 0, 0, 0, 0x00, 0x53, 0xff, 0x45];
+
+/// A frame and when it reached the proxy.
+type Frame = (Instant, Vec<u8>);
 
 #[derive(Debug, Clone, Copy, Default)]
 struct State {
@@ -28,6 +37,8 @@ struct State {
     freeze_after_transfer: bool,
     /// The broker's outcomes are dropped; everything else goes through.
     outcomes_withheld: bool,
+    /// How long every frame is on its way, in each direction.
+    delay: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -36,6 +47,8 @@ struct Seen {
     sender: Option<(u16, u32)>,
     /// Detaches the broker sent to the client.
     server_detaches: usize,
+    /// Ends the client sent towards the broker.
+    client_ends: usize,
     /// Ends the broker sent to the client.
     server_ends: usize,
     /// The client's answer to a detach this proxy asked for is not the broker's to see.
@@ -43,7 +56,11 @@ struct Seen {
     /// The same for an end this proxy asked for, by channel.
     swallow_end: Option<u16>,
     /// The way to the broker of the latest connection.
-    to_server: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    to_server: Option<mpsc::UnboundedSender<Frame>>,
+    /// The same towards the client.
+    to_client: Option<mpsc::UnboundedSender<Frame>>,
+    /// Sockets to the client that no longer take anything.
+    clients_gone: usize,
 }
 
 impl Seen {
@@ -57,7 +74,7 @@ impl Seen {
         self.to_server
             .as_ref()
             .expect("a connection is open")
-            .send(frame)
+            .send((Instant::now(), frame))
             .expect("the connection is open");
     }
 }
@@ -161,11 +178,41 @@ impl Proxy {
             .send_modify(|state| state.outcomes_withheld = true);
     }
 
+    /// Puts the broker `delay` away: every frame takes that long in each direction, however many
+    /// are on their way.
+    pub(crate) fn delay(&self, delay: Duration) {
+        self.shared.state.send_modify(|state| state.delay = delay);
+    }
+
     /// Forwards what was held back.
     pub(crate) fn thaw(&self) {
         self.shared
             .state
             .send_modify(|state| state.to_client_frozen = false);
+    }
+
+    /// Sends the client of the latest connection a frame it cannot read. The broker's side of the
+    /// connection stays as it is.
+    pub(crate) fn garble(&self) {
+        self.shared
+            .seen()
+            .to_client
+            .as_ref()
+            .expect("a connection is open")
+            .send((Instant::now(), GARBAGE.to_vec()))
+            .expect("the connection is open");
+    }
+
+    /// Resolves once the client's socket is gone altogether: a socket only closed for writing
+    /// still takes what the proxy goes on sending.
+    pub(crate) async fn client_gone(&self) {
+        while self.shared.seen().clients_gone == 0 {
+            if let Some(to_client) = &self.shared.seen().to_client {
+                // Refused once the writer has ended, which the counter then says.
+                let _ = to_client.send((Instant::now(), HEARTBEAT.to_vec()));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     /// Resolves once a detach of the broker's has been forwarded to the client. Forwarded is not
@@ -180,6 +227,13 @@ impl Proxy {
         self.shared
             .until(|seen| seen.server_detaches > 0 && seen.swallow_detach.is_none())
             .await;
+    }
+
+    /// Resolves once the client has sent an end of a session.
+    pub(crate) async fn client_ended_a_session(&self) {
+        while self.shared.seen().client_ends == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub(crate) fn server_detaches(&self) -> usize {
@@ -222,7 +276,11 @@ async fn connection(client: TcpStream, upstream: SocketAddr, shared: Arc<Shared>
     let (server_read, server_write) = server.into_split();
     let (to_server, server_frames) = mpsc::unbounded_channel();
     let (to_client, client_frames) = mpsc::unbounded_channel();
-    shared.seen().to_server = Some(to_server.clone());
+    {
+        let mut seen = shared.seen();
+        seen.to_server = Some(to_server.clone());
+        seen.to_client = Some(to_client.clone());
+    }
 
     let mut readers = JoinSet::new();
     readers.spawn(read(client_read, to_server, Arc::clone(&shared), true));
@@ -269,7 +327,7 @@ async fn frame(from: &mut OwnedReadHalf) -> Option<Vec<u8>> {
 
 async fn read(
     mut from: OwnedReadHalf,
-    to: mpsc::UnboundedSender<Vec<u8>>,
+    to: mpsc::UnboundedSender<Frame>,
     shared: Arc<Shared>,
     from_client: bool,
 ) {
@@ -278,7 +336,7 @@ async fn read(
             shared.moved.notify_waiters();
             continue;
         }
-        if to.send(frame).is_err() {
+        if to.send((Instant::now(), frame)).is_err() {
             break;
         }
     }
@@ -299,9 +357,12 @@ fn inspect(seen: &mut Seen, frame: &[u8]) -> bool {
                 return true;
             }
         }
-        Some((channel, END, _)) if seen.swallow_end == Some(channel) => {
-            seen.swallow_end = None;
-            return true;
+        Some((channel, END, _)) => {
+            if seen.swallow_end == Some(channel) {
+                seen.swallow_end = None;
+                return true;
+            }
+            seen.client_ends += 1;
         }
         _ => {}
     }
@@ -310,13 +371,17 @@ fn inspect(seen: &mut Seen, frame: &[u8]) -> bool {
 
 async fn write(
     mut to: OwnedWriteHalf,
-    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut frames: mpsc::UnboundedReceiver<Frame>,
     shared: Arc<Shared>,
     generation: u64,
     towards_client: bool,
 ) {
     let mut state = shared.state.subscribe();
-    while let Some(frame) = frames.recv().await {
+    while let Some((arrived, frame)) = frames.recv().await {
+        let delay = state.borrow().delay;
+        if !delay.is_zero() {
+            sleep_until(arrived + delay).await;
+        }
         if towards_client {
             // A cut ends the wait without letting the held frame through.
             let now = state
@@ -332,6 +397,9 @@ async fn write(
             }
         }
         if to.write_all(&frame).await.is_err() {
+            if towards_client {
+                shared.seen().clients_gone += 1;
+            }
             break;
         }
         if towards_client {
