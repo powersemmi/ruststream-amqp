@@ -2,21 +2,66 @@
 //! one.
 
 use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::fmt;
+use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use fe2o3_amqp::Sender;
+use fe2o3_amqp::link::{ErrorRecovery, LinkStateError, SendError};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use crate::error::{AmqpError, box_err};
+use crate::session::{Ended, reason};
 
 /// How many sender links stay attached for later publishes.
 // Why bounded, and why this low: a server limits the links of a session (`RabbitMQ` allows 256 by
 // default), and the shared session also carries the reply receivers and the transaction control
 // links. A service that publishes to more steady addresses than this still works, it re-attaches.
 const MAX_SENDER_LINKS: usize = 128;
+
+/// Why a send on a link failed.
+pub(crate) struct SendFailure {
+    source: Box<dyn StdError + Send + Sync>,
+    /// The link cannot carry another message.
+    link_lost: bool,
+}
+
+impl SendFailure {
+    /// A failure after which the client says `recovery` is what the link needs.
+    pub(crate) fn new<E>(error: E, recovery: ErrorRecovery) -> Self
+    where
+        E: StdError + Send + Sync + 'static,
+    {
+        Self {
+            source: box_err(error),
+            link_lost: recovery != ErrorRecovery::UseLink,
+        }
+    }
+}
+
+impl From<SendError> for SendFailure {
+    fn from(error: SendError) -> Self {
+        let recovery = error.recovery();
+        Self::new(error, recovery)
+    }
+}
+
+// A slot is made once per link and lives behind an `Arc`, so its size is not moved around, and
+// boxing the sender would put a pointer chase into every publish.
+#[allow(clippy::large_enum_variant)]
+enum Slot {
+    Live {
+        sender: Sender,
+        ended: Ended,
+    },
+    /// A publish found the link unusable, for this reason.
+    Failed(String),
+    Closed,
+}
 
 /// One sender link on the shared publisher session, held in a slot the connection can empty.
 ///
@@ -27,34 +72,71 @@ const MAX_SENDER_LINKS: usize = 128;
 /// than a handle that may already be gone. Emptying the slot hands the link to `close`, which
 /// awaits that answer, and leaves a publish that raced the teardown with an empty slot to report
 /// `NotConnected` against rather than a link the peer has already forgotten.
-pub(crate) struct SenderLink(Mutex<Option<Sender>>);
+pub(crate) struct SenderLink {
+    slot: Mutex<Slot>,
+    /// Set with [`Slot::Failed`], for the cache to read without waiting for the slot.
+    failed: AtomicBool,
+}
 
 impl SenderLink {
-    pub(crate) fn new(sender: Sender) -> Self {
-        Self(Mutex::new(Some(sender)))
+    pub(crate) fn new(sender: Sender, ended: Ended) -> Self {
+        Self::holding(Slot::Live { sender, ended })
     }
 
-    /// Runs `f` against the live link, or reports [`AmqpError::NotConnected`] once it is closed.
+    fn holding(slot: Slot) -> Self {
+        Self {
+            slot: Mutex::new(slot),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    /// Runs `send` against the live link until it answers or the session ends, or reports
+    /// [`AmqpError::NotConnected`] once the link is closed. The outcome is asked for first, so one
+    /// that has arrived wins over the end of the session.
     // The guard intentionally spans the call: one link cannot carry two transfers at once, so
     // serialising publishers on the slot is the point rather than an oversight.
     #[allow(clippy::significant_drop_tightening)]
-    pub(crate) async fn with<F, T>(&self, f: F) -> Result<T, AmqpError>
+    pub(crate) async fn send<F, T>(&self, address: &str, send: F) -> Result<T, AmqpError>
     where
-        F: AsyncFnOnce(&mut Sender) -> Result<T, AmqpError>,
+        F: AsyncFnOnce(&mut Sender) -> Result<T, SendFailure>,
     {
-        let mut slot = self.0.lock().await;
-        let sender = slot.as_mut().ok_or(AmqpError::NotConnected)?;
-        f(sender).await
+        let publish = |source| AmqpError::Publish {
+            address: address.to_owned(),
+            source,
+        };
+        let mut slot = self.slot.lock().await;
+        let failure = match &mut *slot {
+            Slot::Live { sender, ended } => tokio::select! {
+                biased;
+                answer = send(sender) => match answer {
+                    Ok(value) => return Ok(value),
+                    Err(failure) => failure,
+                },
+                ended = ended => SendFailure {
+                    source: box_err(LinkStateError::SessionStopped(reason(ended))),
+                    link_lost: true,
+                },
+            },
+            Slot::Failed(why) => {
+                return Err(publish(Box::from(format!(
+                    "the link failed under an earlier publish, so this message was not sent: {why}"
+                ))));
+            }
+            Slot::Closed => return Err(AmqpError::NotConnected),
+        };
+        if failure.link_lost {
+            // The next publish to the address attaches a link of its own.
+            *slot = Slot::Failed(failure.source.to_string());
+            self.failed.store(true, Ordering::Release);
+        }
+        Err(publish(failure.source))
     }
 
     async fn close(&self, address: &str) -> Result<(), AmqpError> {
         // Take the link out under the lock and close it outside: a publish that races the
         // teardown then finds an empty slot instead of waiting on the close.
-        let taken = {
-            let mut slot = self.0.lock().await;
-            slot.take()
-        };
-        let Some(sender) = taken else {
+        let taken = mem::replace(&mut *self.slot.lock().await, Slot::Closed);
+        let Slot::Live { sender, .. } = taken else {
             return Ok(());
         };
         sender.close().await.map_err(|e| AmqpError::Detach {
@@ -85,9 +167,14 @@ pub(crate) struct SenderLinks {
 }
 
 impl SenderLinks {
-    /// The link attached for `address`, marked as just used.
+    /// The link attached for `address`, marked as just used. A link a publish found unusable is
+    /// dropped instead.
     pub(crate) fn get(&mut self, address: &str) -> Option<Arc<SenderLink>> {
         let cached = self.links.get_mut(address)?;
+        if cached.link.failed.load(Ordering::Acquire) {
+            self.links.remove(address);
+            return None;
+        }
         self.uses += 1;
         cached.last_used = self.uses;
         Some(Arc::clone(&cached.link))
@@ -165,7 +252,7 @@ mod tests {
 
     /// A link with nothing attached, which needs no server and closes at once.
     fn detached() -> SenderLink {
-        SenderLink(Mutex::new(None))
+        SenderLink::holding(Slot::Closed)
     }
 
     fn add(links: &mut SenderLinks, address: &str) -> Arc<SenderLink> {

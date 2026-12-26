@@ -22,11 +22,11 @@ use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
+use fe2o3_amqp::Receiver;
 use fe2o3_amqp::connection::{Connection, ConnectionHandle, Error as ConnectionError};
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 use fe2o3_amqp::sasl_profile::SaslProfile;
-use fe2o3_amqp::session::{Session, SessionHandle};
-use fe2o3_amqp::{Receiver, Sender};
+use fe2o3_amqp::session::Session;
 use fe2o3_amqp_types::messaging::Source;
 use fe2o3_amqp_types::primitives::{Array, Symbol};
 #[cfg(feature = "testing")]
@@ -52,6 +52,7 @@ use crate::error::{AmqpError, box_err};
 use crate::in_process::{self, Bus};
 use crate::publisher::{AmqpPublish, AmqpPublisher};
 use crate::sender_links::{SenderLink, SenderLinks};
+use crate::session::SharedSession;
 use crate::subscriber::AmqpSubscriber;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 use crate::tls::{self, Tls};
@@ -98,7 +99,7 @@ pub(crate) struct AmqpCore {
     pub(crate) conn: Mutex<ConnectionHandle<()>>,
     /// The shared session publishers attach their links on. Subscriptions get their own session
     /// each, so one slow consumer cannot exhaust the shared flow window.
-    pub(crate) session: Mutex<SessionHandle<()>>,
+    pub(crate) session: SharedSession,
     /// The sender links attached on that session, owned here rather than by the publisher handle
     /// that attached them. See [`SenderLink`] for why the connection has to own them.
     senders: Mutex<SenderLinks>,
@@ -135,8 +136,15 @@ impl AmqpCore {
         // Checked again under the lock: shutdown drains the cache under it, and a link attached
         // afterwards would never be closed.
         self.ensure_open()?;
-        let sender = ConnectedAmqpBroker::attach_sender(self, address).await?;
-        Ok(senders.insert(address, SenderLink::new(sender), &self.runtime))
+        let (sender, ended) = self
+            .session
+            .attach_sender(self.link_name("sender"), address)
+            .await
+            .map_err(|e| AmqpError::Attach {
+                address: address.to_owned(),
+                source: box_err(e),
+            })?;
+        Ok(senders.insert(address, SenderLink::new(sender, ended), &self.runtime))
     }
 
     /// Closes the sender links, reporting the first failure once all of them have been
@@ -560,7 +568,7 @@ impl Broker for AmqpBroker {
                     .map_err(|e| AmqpError::Session(box_err(e)))?;
                 Ok::<_, AmqpError>(Link::Amqp(Arc::new(AmqpCore {
                     conn: Mutex::new(conn),
-                    session: Mutex::new(session),
+                    session: SharedSession::own(session, &Handle::current()),
                     senders: Mutex::default(),
                     pumps: Pumps::new(),
                     closed: AtomicBool::new(false),
@@ -732,26 +740,11 @@ impl ConnectedAmqpBroker {
         }
     }
 
-    /// Attaches a sender link for `address` on the shared publisher session.
-    pub(crate) async fn attach_sender(core: &AmqpCore, address: &str) -> Result<Sender, AmqpError> {
-        let mut session = core.session.lock().await;
-        Sender::attach(&mut session, core.link_name("sender"), address)
-            .await
-            .map_err(|e| AmqpError::Attach {
-                address: address.to_owned(),
-                source: box_err(e),
-            })
-    }
-
     /// Attaches a dynamically addressed receiver (the broker names the source), for
     /// request/reply.
     pub(crate) async fn attach_dynamic_receiver(core: &AmqpCore) -> Result<Receiver, AmqpError> {
-        let mut session = core.session.lock().await;
-        Receiver::builder()
-            .name(core.link_name("reply"))
-            .source(Source::builder().dynamic(true).build())
-            .auto_accept(true)
-            .attach(&mut session)
+        core.session
+            .attach_reply_receiver(core.link_name("reply"))
             .await
             .map_err(|e| AmqpError::Attach {
                 address: "(dynamic)".to_owned(),
@@ -791,13 +784,10 @@ impl ConnectedBroker for ConnectedAmqpBroker {
         // failure: the outer ones after it are its consequences, not independent faults.
         let sessions_ended = core.pumps.stop_all().await;
         let senders_result = core.close_senders().await;
-        let session_result = {
-            let mut session = core.session.lock().await;
-            session.end().await
-        };
+        let session_result = core.session.end().await;
         let conn_result = core.close_connection(sessions_ended).await;
         senders_result?;
-        session_result.map_err(|e| AmqpError::Session(box_err(e)))?;
+        session_result.map_err(AmqpError::Session)?;
         conn_result.map_err(|e| AmqpError::Connect(box_err(e)))?;
         Ok(())
     }
