@@ -68,8 +68,9 @@ item's own documentation keeps the detail.
   and [`AmqpError::NotConnected`] for a publisher used afterwards.
 - [Prelude][c-prelude]: [`prelude`], the one glob an `AMQP` service imports.
 - [Errors][c-errors]: [`AmqpError`].
-- [Lost connection][c-lost-connection]: what subscriptions and publishes report after one, and how
-  the service stops for its supervisor to restart it.
+- [Lost connection][c-lost-connection]: what subscriptions and publishes report after one, how
+  the service stops for its supervisor to restart it, and how publishing goes on after the broker
+  ends the publishers' session.
 
 ## Subscriptions
 

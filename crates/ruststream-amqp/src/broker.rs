@@ -107,7 +107,8 @@ async fn open_socket(url: &Url) -> Result<TcpStream, AmqpError> {
 /// outlive `shutdown` (aliasing), so the dead-connection path must be a runtime error - the
 /// typed ladder covers only the owner's handle.
 pub(crate) struct AmqpCore {
-    pub(crate) conn: Mutex<ConnectionHandle<()>>,
+    /// Shared with the task that owns the publishers' session, which begins another on it.
+    pub(crate) conn: Arc<Mutex<ConnectionHandle<()>>>,
     /// The shared session publishers attach their links on. Subscriptions get their own session
     /// each, so one slow consumer cannot exhaust the shared flow window.
     pub(crate) session: SharedSession,
@@ -151,7 +152,7 @@ impl AmqpCore {
         // Checked again under the lock: shutdown drains the cache under it, and a link attached
         // afterwards would never be closed.
         self.ensure_open()?;
-        let (sender, ended) = self
+        let (sender, watch) = self
             .session
             .attach_sender(self.link_name("sender"), address)
             .await
@@ -159,7 +160,7 @@ impl AmqpCore {
                 address: address.to_owned(),
                 source: box_err(e),
             })?;
-        Ok(senders.insert(address, SenderLink::new(sender, ended), &self.runtime))
+        Ok(senders.insert(address, SenderLink::new(sender, watch), &self.runtime))
     }
 
     /// Detaches a request's reply link on the side: the request's answer and its limit do not
@@ -631,9 +632,10 @@ impl Broker for AmqpBroker {
                 let session = Session::begin(&mut conn)
                     .await
                     .map_err(|e| AmqpError::Session(box_err(e)))?;
+                let conn = Arc::new(Mutex::new(conn));
                 Ok::<_, AmqpError>(Link::Amqp(Arc::new(AmqpCore {
-                    conn: Mutex::new(conn),
-                    session: SharedSession::own(session, &Handle::current()),
+                    session: SharedSession::own(Arc::clone(&conn), session, &Handle::current()),
+                    conn,
                     senders: Mutex::default(),
                     pumps: Pumps::new(),
                     detaching: StdMutex::default(),

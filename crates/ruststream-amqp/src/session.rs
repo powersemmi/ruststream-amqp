@@ -1,20 +1,24 @@
-//! The session the publishers share, owned by one task, which attaches links on it for them and
-//! tells what waits for an outcome when the session has ended.
+//! The session the publishers share, owned by one task, which attaches links on it for them,
+//! tells what waits for an outcome when the session has ended, and begins another at the next
+//! attach while the connection lives.
 
 use std::error::Error as StdError;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use fe2o3_amqp::connection::ConnectionHandle;
 use fe2o3_amqp::link::{LinkStateError, ReceiverAttachError, SenderAttachError, SessionStopReason};
 use fe2o3_amqp::session::{Error as SessionError, SessionHandle};
 #[cfg(feature = "transaction")]
 use fe2o3_amqp::transaction::Controller;
-use fe2o3_amqp::{Receiver, Sender};
+use fe2o3_amqp::{Receiver, Sender, Session};
 #[cfg(feature = "transaction")]
 use fe2o3_amqp_types::definitions::SenderSettleMode;
 use fe2o3_amqp_types::messaging::Source;
 #[cfg(feature = "transaction")]
 use fe2o3_amqp_types::transaction::Coordinator;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::error::box_err;
 
@@ -35,13 +39,22 @@ pub(crate) fn reason(
     ended.unwrap_or(SessionStopReason::Ended)
 }
 
+/// What a link holds to hear that the session it is attached on has ended.
+pub(crate) struct Watch {
+    /// Resolves with the reason. A link polls it next to the outcome it waits for.
+    pub(crate) ended: Ended,
+    /// Set, before `ended` resolves, once the session is over while the connection lives: the link
+    /// is of no further use, and the next publish to its address attaches another on a new session.
+    pub(crate) lost: Arc<AtomicBool>,
+}
+
 type Reply<T, E> = oneshot::Sender<Result<T, E>>;
 
 enum Request {
     Sender {
         name: String,
         address: String,
-        reply: Reply<(Sender, Ended), SenderAttachError>,
+        reply: Reply<(Sender, Watch), SenderAttachError>,
     },
     ReplyReceiver {
         name: String,
@@ -50,7 +63,7 @@ enum Request {
     #[cfg(feature = "transaction")]
     Controller {
         name: String,
-        reply: Reply<(Controller, Ended), SenderAttachError>,
+        reply: Reply<(Controller, Watch), SenderAttachError>,
     },
     End {
         reply: Reply<(), Box<dyn StdError + Send + Sync>>,
@@ -63,10 +76,20 @@ pub(crate) struct SharedSession {
 }
 
 impl SharedSession {
-    /// Hands `session` to a task of its own on `runtime`.
-    pub(crate) fn own(session: SessionHandle<()>, runtime: &Handle) -> Self {
+    /// Hands `session`, begun on `conn`, to a task of its own on `runtime`.
+    pub(crate) fn own(
+        conn: Arc<Mutex<ConnectionHandle<()>>>,
+        session: SessionHandle<()>,
+        runtime: &Handle,
+    ) -> Self {
         let (requests, inbox) = mpsc::channel(1);
-        drop(runtime.spawn(serve(session, inbox)));
+        let owner = Owner {
+            conn,
+            session,
+            watching: Watching::default(),
+            closing: false,
+        };
+        drop(runtime.spawn(owner.serve(inbox)));
         Self { requests }
     }
 
@@ -82,7 +105,7 @@ impl SharedSession {
         &self,
         name: String,
         address: &str,
-    ) -> Result<(Sender, Ended), SenderAttachError> {
+    ) -> Result<(Sender, Watch), SenderAttachError> {
         let address = address.to_owned();
         self.ask(|reply| Request::Sender {
             name,
@@ -112,7 +135,7 @@ impl SharedSession {
     pub(crate) async fn attach_controller(
         &self,
         name: String,
-    ) -> Result<(Controller, Ended), SenderAttachError> {
+    ) -> Result<(Controller, Watch), SenderAttachError> {
         self.ask(|reply| Request::Controller { name, reply })
             .await
             .unwrap_or(Err(SenderAttachError::SessionStopped(
@@ -131,49 +154,118 @@ impl SharedSession {
 /// The links that are waiting to hear of the session's end.
 #[derive(Default)]
 struct Watching {
-    links: Vec<oneshot::Sender<SessionStopReason>>,
+    links: Vec<(oneshot::Sender<SessionStopReason>, Arc<AtomicBool>)>,
     ended: Option<SessionStopReason>,
 }
 
 impl Watching {
-    fn add(&mut self) -> Ended {
+    fn add(&mut self) -> Watch {
         let (tell, ended) = oneshot::channel();
+        let lost = Arc::new(AtomicBool::new(false));
         if let Some(reason) = &self.ended {
-            let _ = tell.send(reason.clone());
-            return ended;
+            Self::hear(tell, &lost, reason);
+        } else {
+            // Every transaction adds one, so those whose link is gone are cleared out before the
+            // list would grow.
+            if self.links.len() == self.links.capacity() {
+                self.links.retain(|(tell, _)| !tell.is_closed());
+            }
+            self.links.push((tell, Arc::clone(&lost)));
         }
-        // Every transaction adds one, so those whose link is gone are cleared out before the list
-        // would grow.
-        if self.links.len() == self.links.capacity() {
-            self.links.retain(|link| !link.is_closed());
-        }
-        self.links.push(tell);
-        ended
+        Watch { ended, lost }
     }
 
     fn tell(&mut self, reason: SessionStopReason) {
-        for link in self.links.drain(..) {
-            let _ = link.send(reason.clone());
+        for (tell, lost) in self.links.drain(..) {
+            Self::hear(tell, &lost, &reason);
         }
         self.ended = Some(reason);
     }
+
+    /// The flag goes first: whoever hears the reason finds every link of the session marked. A
+    /// connection that is gone marks nothing, since no session can follow on it.
+    fn hear(
+        tell: oneshot::Sender<SessionStopReason>,
+        lost: &AtomicBool,
+        reason: &SessionStopReason,
+    ) {
+        if outlived_by_the_connection(reason) {
+            lost.store(true, Ordering::Release);
+        }
+        let _ = tell.send(reason.clone());
+    }
 }
 
-async fn serve(mut session: SessionHandle<()>, mut requests: mpsc::Receiver<Request>) {
-    let mut watching = Watching::default();
-    loop {
-        let request = tokio::select! {
-            biased;
-            outcome = session.on_end(), if watching.ended.is_none() => {
-                let why = stop_reason(&mut session, outcome).await;
-                watching.tell(why);
-                continue;
+const fn outlived_by_the_connection(reason: &SessionStopReason) -> bool {
+    !matches!(reason, SessionStopReason::ConnectionStopped(_))
+}
+
+/// What the task that owns the session holds.
+struct Owner {
+    conn: Arc<Mutex<ConnectionHandle<()>>>,
+    session: SessionHandle<()>,
+    watching: Watching,
+    /// Set by the shutdown, after which no session is begun.
+    closing: bool,
+}
+
+impl Owner {
+    async fn serve(mut self, mut requests: mpsc::Receiver<Request>) {
+        loop {
+            let request = tokio::select! {
+                biased;
+                outcome = self.session.on_end(), if self.watching.ended.is_none() => {
+                    self.ended(outcome).await;
+                    continue;
+                }
+                request = requests.recv() => match request {
+                    Some(request) => request,
+                    None => break,
+                },
+            };
+            self.handle(request).await;
+        }
+    }
+
+    async fn ended(&mut self, outcome: Result<(), SessionError>) {
+        let why = stop_reason(&mut self.session, outcome).await;
+        self.watching.tell(why);
+    }
+
+    /// Begins another session if this one has ended and the connection has not. One attempt for one
+    /// attach: a server that ends every session at once is asked again only by the next publish.
+    async fn renew(&mut self) {
+        let over = self
+            .watching
+            .ended
+            .as_ref()
+            .is_some_and(outlived_by_the_connection);
+        if !over || self.closing {
+            return;
+        }
+        // Never given up half way: the server's answer to a begin nobody waits for would find
+        // nobody. A silent peer is ended by the shutdown, which drops the connection.
+        let begun = Session::begin(&mut *self.conn.lock().await).await;
+        match begun {
+            Ok(session) => {
+                self.session = session;
+                self.watching = Watching::default();
             }
-            request = requests.recv() => match request {
-                Some(request) => request,
-                None => break,
-            },
-        };
+            // The attach that follows reports the old session's end.
+            Err(err) => tracing::warn!(error = %err, "amqp publishers' session was not reopened"),
+        }
+    }
+
+    /// An attach that failed because the session stopped is answered only once every link of that
+    /// session has been told, so the caller's next publish finds none of them.
+    async fn after_attach(&mut self, stopped: bool) {
+        if stopped && self.watching.ended.is_none() {
+            let outcome = self.session.on_end().await;
+            self.ended(outcome).await;
+        }
+    }
+
+    async fn handle(&mut self, request: Request) {
         // An attach that has begun is always finished. The client keeps a half-attached link, and
         // the peer's answer to one that was given up finds nobody, which ends the whole session.
         // So a request whose caller has gone is not begun, and a link nobody takes in the end is
@@ -185,25 +277,30 @@ async fn serve(mut session: SessionHandle<()>, mut requests: mpsc::Receiver<Requ
                 reply,
             } => {
                 if reply.is_closed() {
-                    continue;
+                    return;
                 }
-                let attached = Sender::attach(&mut session, name, address)
-                    .await
-                    .map(|sender| (sender, watching.add()));
+                self.renew().await;
+                let attached = Sender::attach(&mut self.session, name, address).await;
+                let stopped = matches!(attached, Err(SenderAttachError::SessionStopped(_)));
+                self.after_attach(stopped).await;
+                let attached = attached.map(|sender| (sender, self.watching.add()));
                 if let Err(Ok((sender, _))) = reply.send(attached) {
                     drop(tokio::spawn(sender.close()));
                 }
             }
             Request::ReplyReceiver { name, reply } => {
                 if reply.is_closed() {
-                    continue;
+                    return;
                 }
+                self.renew().await;
                 let attached = Receiver::builder()
                     .name(name)
                     .source(Source::builder().dynamic(true).build())
                     .auto_accept(true)
-                    .attach(&mut session)
+                    .attach(&mut self.session)
                     .await;
+                let stopped = matches!(attached, Err(ReceiverAttachError::SessionStopped(_)));
+                self.after_attach(stopped).await;
                 if let Err(Ok(receiver)) = reply.send(attached) {
                     drop(tokio::spawn(receiver.detach()));
                 }
@@ -211,8 +308,9 @@ async fn serve(mut session: SessionHandle<()>, mut requests: mpsc::Receiver<Requ
             #[cfg(feature = "transaction")]
             Request::Controller { name, reply } => {
                 if reply.is_closed() {
-                    continue;
+                    return;
                 }
+                self.renew().await;
                 // The control link is attached with snd-settle-mode Mixed rather than through
                 // `OwnedTransaction::declare`, which hardcodes Unsettled: the client requires the
                 // broker to echo the mode verbatim, and ActiveMQ Artemis answers Mixed. Declare
@@ -222,21 +320,36 @@ async fn serve(mut session: SessionHandle<()>, mut requests: mpsc::Receiver<Requ
                     .name(name)
                     .coordinator(Coordinator::default())
                     .sender_settle_mode(SenderSettleMode::Mixed)
-                    .attach(&mut session)
-                    .await
-                    .map(|controller| (controller, watching.add()));
+                    .attach(&mut self.session)
+                    .await;
+                let stopped = matches!(attached, Err(SenderAttachError::SessionStopped(_)));
+                self.after_attach(stopped).await;
+                let attached = attached.map(|controller| (controller, self.watching.add()));
                 if let Err(Ok((controller, _))) = reply.send(attached) {
                     drop(tokio::spawn(controller.close()));
                 }
             }
             Request::End { reply } => {
-                let ended = match &watching.ended {
-                    None => session.end().await.map_err(box_err),
-                    Some(SessionStopReason::ConnectionStopped(_)) => Ok(()),
-                    Some(why) => Err(box_err(LinkStateError::SessionStopped(why.clone()))),
-                };
-                let _ = reply.send(ended);
+                self.closing = true;
+                let _ = reply.send(self.end().await);
             }
+        }
+    }
+
+    /// A session the peer ended, or lost with its connection, has nothing left to end, and what
+    /// failed with it has been reported by the calls it failed.
+    async fn end(&mut self) -> Result<(), Box<dyn StdError + Send + Sync>> {
+        match &self.watching.ended {
+            None => match self.session.end().await {
+                Err(SessionError::RemoteEnded | SessionError::RemoteEndedWithError(_)) => Ok(()),
+                ended => ended.map_err(box_err),
+            },
+            Some(
+                SessionStopReason::ConnectionStopped(_)
+                | SessionStopReason::RemoteEnded
+                | SessionStopReason::RemoteEndedWithError(_),
+            ) => Ok(()),
+            Some(why) => Err(box_err(LinkStateError::SessionStopped(why.clone()))),
         }
     }
 }
@@ -255,4 +368,38 @@ async fn stop_reason(
     }
     tracing::debug!(?outcome, "amqp shared session ended without a stop reason");
     SessionStopReason::Ended
+}
+
+#[cfg(test)]
+mod tests {
+    use fe2o3_amqp::connection::ConnectionStopReason;
+
+    use super::*;
+
+    #[test]
+    fn a_link_is_marked_before_it_hears_that_the_session_ended() {
+        let mut watching = Watching::default();
+        let mut before = watching.add();
+
+        watching.tell(SessionStopReason::RemoteEnded);
+        let mut after = watching.add();
+
+        for watch in [&mut before, &mut after] {
+            assert!(watch.lost.load(Ordering::Acquire));
+            assert_eq!(watch.ended.try_recv(), Ok(SessionStopReason::RemoteEnded));
+        }
+    }
+
+    #[test]
+    fn a_link_of_a_lost_connection_is_not_marked() {
+        let mut watching = Watching::default();
+        let mut watch = watching.add();
+
+        watching.tell(SessionStopReason::ConnectionStopped(
+            ConnectionStopReason::Closed,
+        ));
+
+        assert!(!watch.lost.load(Ordering::Acquire));
+        assert!(watch.ended.try_recv().is_ok());
+    }
 }

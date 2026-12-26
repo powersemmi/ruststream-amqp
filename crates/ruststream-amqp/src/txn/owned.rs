@@ -193,8 +193,9 @@ impl Transaction for AmqpTransaction {
         let address = msg.name();
         let (mut message, msg) = keep(framed(&msg, None), msg)?;
         let (sender, msg) = keep(live.core.sender_for(address).await, msg)?;
-        fill(&mut message, msg);
         let txn = &live.txn;
+        let ((), msg) = keep(txn.ensure_alive(address), msg)?;
+        fill(&mut message, msg);
         let outcome = sender
             .send(address, async |sender| {
                 txn.txn.post(sender, message).await.map_err(post_failure)

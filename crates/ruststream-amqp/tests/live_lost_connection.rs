@@ -139,17 +139,104 @@ async fn a_publish_in_flight_on_a_cut_connection_returns() {
     let _ = answer(connected.shutdown()).await;
 }
 
-/// The peer may end the publishers' session and keep the connection.
+/// Has the broker end the publishers' session while a publish to `to` waits for its outcome, which
+/// that publish then reports. Once it has, the client knows the session is over.
+async fn end_the_session_under_a_publish(
+    proxy: &Proxy,
+    publisher: &AmqpPublisher,
+    to: &str,
+    arrived: &mut AmqpSubscriber,
+) {
+    proxy.withhold_outcomes();
+    let mut waiting = spawn_publish(publisher.clone(), to.to_owned());
+    assert_eq!(take(arrived).await, b"in flight");
+    assert!(timeout(HELD, &mut waiting).await.is_err(), "no outcome yet");
+
+    proxy.end_session_from_the_broker_side();
+    assert_ended(answer(waiting).await.expect("the task"), to, "RemoteEnded");
+    assert_eq!(proxy.server_ends(), 1, "the broker ended the session");
+    proxy.thaw();
+}
+
+/// The peer may end the publishers' session and keep the connection. The publish waiting at that
+/// moment returns the error, and every later one goes over a new session, to the addresses that
+/// had a link on the old one as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_publish_in_flight_returns_when_the_broker_ends_its_session() {
+async fn the_publishes_after_the_broker_ended_the_session_succeed() {
     let Some(url) = live::url("AMQP_TEST_URL") else {
         return;
     };
-    let target = address("end");
+    let (target, other) = (address("end"), address("end.other"));
     let watcher = connect(&url, "endw").await;
     let mut arrived = watch(&watcher, &target).await;
+    let mut arrived_other = watch(&watcher, &other).await;
     let proxy = Proxy::start(&url).await;
     let connected = connect(&proxy.url(), "end").await;
+    let publisher = connected.publisher();
+    publish(&publisher, &other, b"warm up")
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived_other).await, b"warm up");
+    publish(&publisher, &target, b"warm up")
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived).await, b"warm up");
+
+    end_the_session_under_a_publish(&proxy, &publisher, &target, &mut arrived).await;
+
+    answer(publish(&publisher, &other, b"after"))
+        .await
+        .expect("a publish to another address succeeds");
+    assert_eq!(take(&mut arrived_other).await, b"after");
+    answer(publish(&publisher, &target, b"after"))
+        .await
+        .expect("a publish to the same address succeeds");
+    assert_eq!(take(&mut arrived).await, b"after");
+    answer(connected.shutdown())
+        .await
+        .expect("the shutdown succeeds");
+}
+
+/// The links of the ended session are not closed by the shutdown: there is nothing to close them on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_after_the_broker_ended_the_session_succeeds() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let (target, other) = (address("endshut"), address("endshut.other"));
+    let watcher = connect(&url, "endshutw").await;
+    let mut arrived = watch(&watcher, &target).await;
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "endshut").await;
+    let publisher = connected.publisher();
+    publish(&publisher, &other, b"warm up")
+        .await
+        .expect("publish succeeds");
+    publish(&publisher, &target, b"warm up")
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived).await, b"warm up");
+
+    end_the_session_under_a_publish(&proxy, &publisher, &target, &mut arrived).await;
+
+    answer(connected.shutdown())
+        .await
+        .expect("the shutdown succeeds");
+}
+
+/// The session may end while the task that owns it is attaching a link on it, to a server that
+/// has not answered. Both publishes return then, and the next ones go over a new session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_ended_under_an_unanswered_attach_returns_both_publishes() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let (target, other) = (address("endattach"), address("endattach.other"));
+    let watcher = connect(&url, "endattachw").await;
+    let mut arrived = watch(&watcher, &target).await;
+    let mut arrived_other = watch(&watcher, &other).await;
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "endattach").await;
     let publisher = connected.publisher();
     publish(&publisher, &target, b"warm up")
         .await
@@ -157,18 +244,183 @@ async fn a_publish_in_flight_returns_when_the_broker_ends_its_session() {
     assert_eq!(take(&mut arrived).await, b"warm up");
 
     proxy.withhold_outcomes();
-    let mut first = spawn_publish(publisher.clone(), target.clone());
+    let mut waiting = spawn_publish(publisher.clone(), target.clone());
     assert_eq!(take(&mut arrived).await, b"in flight");
-    assert!(timeout(HELD, &mut first).await.is_err(), "no outcome yet");
+    proxy.withhold_attaches();
+    let mut attaching = spawn_publish(publisher.clone(), other.clone());
+    assert!(
+        timeout(HELD, &mut attaching).await.is_err(),
+        "the attach has no answer"
+    );
+    assert!(timeout(HELD, &mut waiting).await.is_err(), "no outcome yet");
 
     proxy.end_session_from_the_broker_side();
     assert_ended(
-        answer(first).await.expect("the task"),
+        answer(waiting).await.expect("the task"),
         &target,
         "RemoteEnded",
     );
-    assert_eq!(proxy.server_ends(), 1, "the broker ended the session");
-    let _ = answer(connected.shutdown()).await;
+    let attaching = answer(attaching).await.expect("the task");
+    assert!(
+        matches!(&attaching, Err(AmqpError::Attach { address, .. }) if *address == other),
+        "{attaching:?}"
+    );
+    proxy.thaw();
+
+    answer(publish(&publisher, &other, b"after"))
+        .await
+        .expect("a publish to the address whose attach failed succeeds");
+    assert_eq!(take(&mut arrived_other).await, b"after");
+    answer(publish(&publisher, &target, b"after"))
+        .await
+        .expect("a publish to the address of the refused one succeeds");
+    assert_eq!(take(&mut arrived).await, b"after");
+    answer(connected.shutdown())
+        .await
+        .expect("the shutdown succeeds");
+}
+
+/// An attach the session ends under returns once every link of that session is forgotten, those of
+/// publishes that never waited for anything included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_after_a_failed_attach_finds_no_old_link() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let (target, other) = (address("endlink"), address("endlink.other"));
+    let watcher = connect(&url, "endlinkw").await;
+    let mut arrived = watch(&watcher, &target).await;
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "endlink").await;
+    let publisher = connected.publisher();
+    publish(&publisher, &target, b"warm up")
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived).await, b"warm up");
+
+    proxy.withhold_attaches();
+    let mut attaching = spawn_publish(publisher.clone(), other.clone());
+    assert!(
+        timeout(HELD, &mut attaching).await.is_err(),
+        "the attach has no answer"
+    );
+    proxy.end_session_from_the_broker_side();
+    let attaching = answer(attaching).await.expect("the task");
+    assert!(
+        matches!(&attaching, Err(AmqpError::Attach { .. })),
+        "{attaching:?}"
+    );
+    proxy.thaw();
+
+    answer(publish(&publisher, &target, b"after"))
+        .await
+        .expect("a publish over the link attached before succeeds");
+    assert_eq!(take(&mut arrived).await, b"after");
+    answer(connected.shutdown())
+        .await
+        .expect("the shutdown succeeds");
+}
+
+/// The broker may end the session while no publish waits. A publish that finds it out returns the
+/// error only once every link of that session is forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_publish_after_an_idle_end_leaves_no_old_link_behind() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let (target, other) = (address("endidle"), address("endidle.other"));
+    let watcher = connect(&url, "endidlew").await;
+    let mut arrived = watch(&watcher, &other).await;
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "endidle").await;
+    let publisher = connected.publisher();
+    for to in [&other, &target] {
+        publish(&publisher, to, b"warm up")
+            .await
+            .expect("publish succeeds");
+    }
+    assert_eq!(take(&mut arrived).await, b"warm up");
+
+    proxy.end_session_from_the_broker_side();
+    timeout(HUNG, proxy.broker_ended_a_session())
+        .await
+        .expect("the broker ends the session");
+
+    // It may go out before or after the client has heard: it fails only in the first case.
+    if let Err(refused) = answer(publish(&publisher, &target, b"first")).await {
+        assert_ended(Err(refused), &target, "RemoteEnded");
+    }
+    answer(publish(&publisher, &other, b"after"))
+        .await
+        .expect("a publish to another address succeeds");
+    assert_eq!(take(&mut arrived).await, b"after");
+    answer(connected.shutdown())
+        .await
+        .expect("the shutdown succeeds");
+}
+
+/// A full cache of links is dropped with its session: nothing is closed one by one on a distant
+/// broker, and the shutdown right after stays within its limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_cache_of_an_ended_session_costs_the_shutdown_nothing() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "endfull").await;
+    let publisher = connected.publisher();
+    let to = |index: usize| address(&format!("endfull.{index}"));
+    for index in 0..128 {
+        publish(&publisher, &to(index), b"kept")
+            .await
+            .expect("publish succeeds");
+    }
+
+    proxy.delay(Duration::from_millis(100));
+    proxy.end_session_from_the_broker_side();
+    timeout(HUNG, proxy.broker_ended_a_session())
+        .await
+        .expect("the broker ends the session");
+    if let Err(refused) = answer(publish(&publisher, &to(0), b"first")).await {
+        assert_ended(Err(refused), &to(0), "RemoteEnded");
+    }
+    answer(publish(&publisher, &to(1), b"after"))
+        .await
+        .expect("a publish over the new session succeeds");
+    answer(connected.shutdown())
+        .await
+        .expect("the shutdown succeeds");
+}
+
+/// The reply link of a request is attached on the new session too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_after_the_broker_ended_the_session_is_answered() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let (target, requests) = (address("endreq"), address("endreq.requests"));
+    let watcher = connect(&url, "endreqw").await;
+    let mut arrived = watch(&watcher, &target).await;
+    let responding = responder(&url, &requests).await;
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "endreq").await;
+    let publisher = connected.publisher();
+    publish(&publisher, &target, b"warm up")
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived).await, b"warm up");
+
+    end_the_session_under_a_publish(&proxy, &publisher, &target, &mut arrived).await;
+
+    let reply =
+        answer(publisher.request(OutgoingMessage::new(&requests, b"ping".as_slice()), HUNG))
+            .await
+            .expect("the request is answered");
+    assert_eq!(reply.payload(), b"pong");
+    responding.abort();
+    answer(connected.shutdown())
+        .await
+        .expect("the shutdown succeeds");
 }
 
 #[derive(Debug, Serialize, Deserialize, ruststream_amqp::prelude::Outgoing)]
@@ -634,6 +886,42 @@ mod transactions {
         (proxy, connected, publisher)
     }
 
+    /// A commit that finds the session over returns once every link of it is forgotten.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publish_after_a_failed_commit_finds_no_old_link() {
+        let Some(url) = live::url("AMQP_TEST_URL") else {
+            return;
+        };
+        let to = address("txn.endlink");
+        let watcher = connect(&url, "txnendlinkw").await;
+        let mut arrived = watch(&watcher, &to).await;
+        let (proxy, connected, publisher) = transactional(&url, "txnendlink", &to).await;
+        assert_eq!(take(&mut arrived).await, b"warm up");
+        let plain = connected.publisher();
+        publish(&plain, &to, b"warm up")
+            .await
+            .expect("publish succeeds");
+        assert_eq!(take(&mut arrived).await, b"warm up");
+        let owned = publisher.transaction().await.expect("declares");
+
+        // The controller's attach is the latest the proxy saw, on the publishers' session.
+        proxy.end_session_from_the_broker_side();
+        timeout(HUNG, proxy.broker_ended_a_session())
+            .await
+            .expect("the broker ends the session");
+        answer(Box::pin(owned.commit()))
+            .await
+            .expect_err("the transaction cannot commit");
+
+        answer(publish(&plain, &to, b"after"))
+            .await
+            .expect("a publish over the link attached before succeeds");
+        assert_eq!(take(&mut arrived).await, b"after");
+        answer(connected.shutdown())
+            .await
+            .expect("the shutdown succeeds");
+    }
+
     /// Loses the connection while `call` waits for the broker's outcome, and returns what `call`
     /// then answers.
     async fn cut_while_waiting<T: Send + 'static>(
@@ -652,6 +940,62 @@ mod transactions {
             panic!("a transaction error was expected, got {result:?}");
         };
         assert!(reason.contains("ConnectionStopped"), "{reason}");
+    }
+
+    /// A transaction open when the broker ends the session is lost with it; the next one works.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transaction_after_the_broker_ended_the_session_succeeds() {
+        let Some(url) = live::url("AMQP_TEST_URL") else {
+            return;
+        };
+        let to = address("txn.end");
+        let watcher = connect(&url, "txnendw").await;
+        let mut arrived = watch(&watcher, &to).await;
+        let (proxy, connected, publisher) = transactional(&url, "txnend", &to).await;
+        assert_eq!(take(&mut arrived).await, b"warm up");
+        publisher.begin_transaction().await.expect("begins");
+        let mut owned = publisher.transaction().await.expect("declares");
+        let plain = connected.publisher();
+        publish(&plain, &to, b"warm up")
+            .await
+            .expect("publish succeeds");
+        assert_eq!(take(&mut arrived).await, b"warm up");
+
+        end_the_session_under_a_publish(&proxy, &plain, &to, &mut arrived).await;
+
+        answer(Box::pin(
+            publisher.publish(OutgoingMessage::new(&to, b"lost".as_slice()), None),
+        ))
+        .await
+        .expect_err("a publish in the open transaction fails");
+        answer(Box::pin(publisher.commit()))
+            .await
+            .expect_err("the open transaction cannot commit");
+        answer(Box::pin(
+            owned.publish(OutgoingMessage::new(&to, b"lost".as_slice()), None),
+        ))
+        .await
+        .expect_err("a publish in the owned transaction fails");
+        answer(Box::pin(owned.commit()))
+            .await
+            .expect_err("the owned transaction cannot commit");
+
+        answer(Box::pin(publisher.begin_transaction()))
+            .await
+            .expect("the next transaction begins");
+        answer(Box::pin(
+            publisher.publish(OutgoingMessage::new(&to, b"next".as_slice()), None),
+        ))
+        .await
+        .map_err(|refused| refused.into_parts().0)
+        .expect("the publish in it succeeds");
+        answer(Box::pin(publisher.commit()))
+            .await
+            .expect("it commits");
+        assert_eq!(take(&mut arrived).await, b"next");
+        answer(connected.shutdown())
+            .await
+            .expect("the shutdown succeeds");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use fe2o3_amqp::Sender;
-use fe2o3_amqp::link::{ErrorRecovery, LinkStateError, SendError};
+use fe2o3_amqp::link::{DetachError, ErrorRecovery, LinkStateError, SendError, SessionStopReason};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use tokio::runtime::Handle;
@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use crate::error::{AmqpError, box_err};
-use crate::session::{Ended, reason};
+use crate::session::{Ended, Watch, reason};
 
 /// How many sender links stay attached for later publishes.
 // Why bounded, and why this low: a server limits the links of a session (`RabbitMQ` allows 256 by
@@ -30,6 +30,8 @@ pub(crate) struct SendFailure {
     source: Box<dyn StdError + Send + Sync>,
     /// The link cannot carry another message.
     link_lost: bool,
+    /// The session stopped under the link, which its owner is about to tell.
+    session_stopped: bool,
 }
 
 impl SendFailure {
@@ -41,8 +43,17 @@ impl SendFailure {
         Self {
             source: box_err(error),
             link_lost: recovery != ErrorRecovery::UseLink,
+            session_stopped: stops_the_session(recovery),
         }
     }
+}
+
+/// Whether the client says the session is gone, with the connection or without it.
+pub(crate) const fn stops_the_session(recovery: ErrorRecovery) -> bool {
+    matches!(
+        recovery,
+        ErrorRecovery::ReconnectSession | ErrorRecovery::ReconnectConnection
+    )
 }
 
 impl From<SendError> for SendFailure {
@@ -76,19 +87,21 @@ enum Slot {
 /// `NotConnected` against rather than a link the peer has already forgotten.
 pub(crate) struct SenderLink {
     slot: Mutex<Slot>,
-    /// Set with [`Slot::Failed`], for the cache to read without waiting for the slot.
-    failed: AtomicBool,
+    /// Set with [`Slot::Failed`], and by the session's owner once the session is over, for the
+    /// cache to read without waiting for the slot.
+    failed: Arc<AtomicBool>,
 }
 
 impl SenderLink {
-    pub(crate) fn new(sender: Sender, ended: Ended) -> Self {
-        Self::holding(Slot::Live { sender, ended })
+    pub(crate) fn new(sender: Sender, watch: Watch) -> Self {
+        let Watch { ended, lost } = watch;
+        Self::holding(Slot::Live { sender, ended }, lost)
     }
 
-    fn holding(slot: Slot) -> Self {
+    fn holding(slot: Slot, failed: Arc<AtomicBool>) -> Self {
         Self {
             slot: Mutex::new(slot),
-            failed: AtomicBool::new(false),
+            failed,
         }
     }
 
@@ -108,17 +121,34 @@ impl SenderLink {
         };
         let mut slot = self.slot.lock().await;
         let failure = match &mut *slot {
-            Slot::Live { sender, ended } => tokio::select! {
-                biased;
-                answer = send(sender) => match answer {
-                    Ok(value) => return Ok(value),
-                    Err(failure) => failure,
-                },
-                ended = ended => SendFailure {
-                    source: box_err(LinkStateError::SessionStopped(reason(ended))),
-                    link_lost: true,
-                },
-            },
+            Slot::Live { sender, ended } => {
+                let (failure, untold) = tokio::select! {
+                    biased;
+                    answer = send(sender) => match answer {
+                        Ok(value) => return Ok(value),
+                        Err(failure) => {
+                            let untold = failure.session_stopped;
+                            (failure, untold)
+                        }
+                    },
+                    ended = &mut *ended => {
+                        let failure = SendFailure {
+                            source: box_err(LinkStateError::SessionStopped(reason(ended))),
+                            link_lost: true,
+                            session_stopped: true,
+                        };
+                        (failure, false)
+                    }
+                };
+                // The client can answer a send before the session's owner has heard of the end.
+                // The publish returns only once every link of that session is marked, so the next
+                // one uses none of them. The wait ends with the session: the owner is at most
+                // attaching on it, and that attach fails as the session stops.
+                if untold {
+                    let _ = ended.await;
+                }
+                failure
+            }
             Slot::Failed(why) => {
                 return Err(publish(Box::from(format!(
                     "the link failed under an earlier publish, so this message was not sent: {why}"
@@ -141,10 +171,20 @@ impl SenderLink {
         let Slot::Live { sender, .. } = taken else {
             return Ok(());
         };
-        sender.close().await.map_err(|e| AmqpError::Detach {
-            address: address.to_owned(),
-            source: box_err(e),
-        })
+        // There is nothing to close a link on once its session is over.
+        if self.failed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        match sender.close().await {
+            Ok(())
+            | Err(DetachError::SessionStopped(
+                SessionStopReason::RemoteEnded | SessionStopReason::RemoteEndedWithError(_),
+            )) => Ok(()),
+            Err(e) => Err(AmqpError::Detach {
+                address: address.to_owned(),
+                source: box_err(e),
+            }),
+        }
     }
 }
 
@@ -169,8 +209,8 @@ pub(crate) struct SenderLinks {
 }
 
 impl SenderLinks {
-    /// The link attached for `address`, marked as just used. A link a publish found unusable is
-    /// dropped instead.
+    /// The link attached for `address`, marked as just used. A link a publish found unusable, or
+    /// one whose session is over, is dropped instead.
     pub(crate) fn get(&mut self, address: &str) -> Option<Arc<SenderLink>> {
         let cached = self.links.get_mut(address)?;
         if cached.link.failed.load(Ordering::Acquire) {
@@ -262,7 +302,7 @@ mod tests {
 
     /// A link with nothing attached, which needs no server and closes at once.
     fn detached() -> SenderLink {
-        SenderLink::holding(Slot::Closed)
+        SenderLink::holding(Slot::Closed, Arc::default())
     }
 
     fn add(links: &mut SenderLinks, address: &str) -> Arc<SenderLink> {
@@ -284,6 +324,30 @@ mod tests {
 
     fn kept(links: &SenderLinks, index: usize) -> bool {
         links.links.contains_key(&address(index))
+    }
+
+    #[tokio::test]
+    async fn a_link_whose_session_is_over_is_forgotten() {
+        let mut links = SenderLinks::default();
+        let lost = Arc::new(AtomicBool::new(false));
+        let link = SenderLink::holding(Slot::Closed, Arc::clone(&lost));
+        links.insert("gone", link, &Handle::current());
+        add(&mut links, "kept");
+
+        lost.store(true, Ordering::Release);
+
+        assert!(links.get("gone").is_none());
+        assert!(links.get("kept").is_some());
+        assert_eq!(links.links.len(), 1);
+    }
+
+    #[test]
+    fn only_a_stopped_session_is_waited_for() {
+        assert!(stops_the_session(ErrorRecovery::ReconnectSession));
+        assert!(stops_the_session(ErrorRecovery::ReconnectConnection));
+        assert!(!stops_the_session(ErrorRecovery::ReattachLink));
+        assert!(!stops_the_session(ErrorRecovery::NewLink));
+        assert!(!stops_the_session(ErrorRecovery::UseLink));
     }
 
     #[tokio::test]
