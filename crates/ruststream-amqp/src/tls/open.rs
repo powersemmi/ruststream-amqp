@@ -18,7 +18,6 @@ use fe2o3_amqp_types::primitives::{Binary, Symbol};
 use fe2o3_amqp_types::sasl::{SaslCode, SaslInit, SaslResponse};
 use futures::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_util::codec::{FramedRead, FramedWrite};
@@ -26,12 +25,13 @@ use url::Url;
 
 use super::Connector;
 use crate::error::{AmqpError, box_err};
+use crate::socket::Socket;
 
 /// The stream the connection runs on once TLS is open.
 #[cfg(feature = "native-tls")]
-pub(crate) type Stream = tokio_native_tls::TlsStream<TcpStream>;
+pub(crate) type Stream = tokio_native_tls::TlsStream<Socket>;
 #[cfg(all(feature = "rustls", not(feature = "native-tls")))]
-pub(crate) type Stream = tokio_rustls::client::TlsStream<TcpStream>;
+pub(crate) type Stream = tokio_rustls::client::TlsStream<Socket>;
 
 /// The SASL mechanism this module negotiates.
 const EXTERNAL: &str = "EXTERNAL";
@@ -44,7 +44,7 @@ const EXTERNAL: &str = "EXTERNAL";
 /// Returns [`AmqpError::Connect`] when the URL names no TLS server name (a bracketed IPv6 address), when the handshake fails (an untrusted broker, a
 /// client certificate the broker refuses), or when the broker refuses the EXTERNAL login.
 pub(crate) async fn establish(
-    socket: TcpStream,
+    socket: Socket,
     url: &Url,
     connector: &Connector,
     external: bool,
@@ -67,7 +67,7 @@ pub(crate) async fn establish(
 async fn handshake(
     connector: &Connector,
     domain: &str,
-    socket: TcpStream,
+    socket: Socket,
 ) -> Result<Stream, AmqpError> {
     connector
         .connect(domain, socket)
@@ -79,7 +79,7 @@ async fn handshake(
 async fn handshake(
     connector: &Connector,
     domain: &str,
-    socket: TcpStream,
+    socket: Socket,
 ) -> Result<Stream, AmqpError> {
     let name = ServerName::try_from(domain.to_owned()).map_err(|e| {
         AmqpError::Connect(format!("{domain:?} is not a TLS server name: {e}").into())

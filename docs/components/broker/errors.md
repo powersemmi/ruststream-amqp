@@ -16,11 +16,11 @@ The client's error behind it is its `source`, so the `fe2o3-amqp` types stay out
 
 | Variant | When |
 |---|---|
-| `Connect` | the URL, the socket, TLS, the login or the AMQP open failed, or the connection failed to close at shutdown |
+| `Connect` | the URL, the socket, TLS, the login or the AMQP open failed, or the connection failed to close at shutdown or in the time it has |
 | `Session` | the broker refused a session, the publishers' or a subscription's |
 | `Attach` | the broker refused a link: a subscription's receiver, a publisher's sender, a request's reply link |
 | `Detach` | a link failed to close at shutdown |
-| `Publish` | the connection failed while a message was sent |
+| `Publish` | the connection or its session ended, or the broker detached the link, while a message was sent; the message may have reached the broker |
 | `PublishNotAccepted` | the broker settled a published message as rejected, released or modified, so the message is not on the broker |
 | `UnsupportedHeader` | a [header](../publishing/headers.md) that rides the `properties` section has a value its property cannot hold: `reply-to` or the partition key that is not UTF-8, a `content-type` that is not ASCII; the message is not sent |
 | `Receive` | the connection failed while a subscription received |
@@ -28,7 +28,7 @@ The client's error behind it is its `source`, so the `fe2o3-amqp` types stay out
 | `RequestTimeout` | a [request](../request-reply/index.md) had no reply within its timeout |
 | `NotConnected` | a publisher, a subscription or a transaction was used before the connect or after the [shutdown](./shutdown.md) |
 | `InvalidAddress` | a subscription's address is empty |
-| `Transaction` | a [transaction](../transactions/index.md) step was called in a state that cannot serve it (`transaction` feature) |
+| `Transaction` | a [transaction](../transactions/index.md) step was called in a state that cannot serve it, was refused by the broker, or was cut off by the end of the connection or its session (`transaction` feature) |
 
 A service meets the error in two places.
 A failed [startup](./startup.md) carries it as a source of the runtime's error, and the service exits before it reads anything.

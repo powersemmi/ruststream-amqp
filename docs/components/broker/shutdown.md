@@ -18,7 +18,9 @@ A publish returns once the broker has settled the message, so what the handlers 
 The broker then closes from the inside out: each subscription's session ends, the publishers' sender links detach, their shared session ends, and the connection closes.
 Each layer still has to carry the broker's answer to the layer inside it, which fixes the order.
 The connection closes only after every subscription's session has ended, the sessions of subscriptions still open at shutdown included, so a clean stop reports no error.
-Every step runs even after an earlier one fails, so a stuck link cannot leave the connection open.
+Every step runs even after an earlier one fails.
+The broker waits for its peer no longer than five seconds for all of them together, so a stuck link cannot leave the connection open.
+After that it drops the connection, which ends whatever was still waiting on it, and reports [`AmqpError::Connect`](api:ruststream_amqp::AmqpError::Connect) naming what did not close.
 The shutdown reports the first failure in that order: [`AmqpError::Detach`](api:ruststream_amqp::AmqpError::Detach) for a link, `AmqpError::Session` for the session, `AmqpError::Connect` for the connection.
 
 A publisher taken before the shutdown keeps pointing at the closed connection.

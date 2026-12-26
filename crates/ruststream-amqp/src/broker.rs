@@ -21,12 +21,13 @@ use std::mem;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
 
+use fe2o3_amqp::Receiver;
 use fe2o3_amqp::connection::{Connection, ConnectionHandle, Error as ConnectionError};
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 use fe2o3_amqp::sasl_profile::SaslProfile;
-use fe2o3_amqp::session::{Session, SessionHandle};
-use fe2o3_amqp::{Receiver, Sender};
+use fe2o3_amqp::session::Session;
 use fe2o3_amqp_types::messaging::Source;
 use fe2o3_amqp_types::primitives::{Array, Symbol};
 #[cfg(feature = "testing")]
@@ -38,7 +39,10 @@ use ruststream::{
 use ruststream::{OutgoingMessage, RawMessage};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
+use tokio::sync::oneshot;
 use tokio::sync::{Mutex, OnceCell, mpsc, watch};
+use tokio::task::JoinSet;
+use tokio::time::timeout;
 use url::Url;
 
 #[cfg(feature = "testing")]
@@ -52,6 +56,8 @@ use crate::error::{AmqpError, box_err};
 use crate::in_process::{self, Bus};
 use crate::publisher::{AmqpPublish, AmqpPublisher};
 use crate::sender_links::{SenderLink, SenderLinks};
+use crate::session::SharedSession;
+use crate::socket::Socket;
 use crate::subscriber::AmqpSubscriber;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 use crate::tls::{self, Tls};
@@ -59,6 +65,12 @@ use crate::tls::{self, Tls};
 /// The AMQP ports a URL that names none falls back to, as the specification assigns them.
 const AMQP_PORT: u16 = 5672;
 const AMQPS_PORT: u16 = 5671;
+
+/// How long closing waits for the peer: the whole shutdown, and a subscription or a reply link
+/// closed while the service runs.
+// Every step of it is a round trip to a peer that answers each at once, so a peer that has taken
+// seconds is not going to.
+pub(crate) const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Connects the socket the connection will run on, with Nagle's algorithm off.
 ///
@@ -98,12 +110,16 @@ pub(crate) struct AmqpCore {
     pub(crate) conn: Mutex<ConnectionHandle<()>>,
     /// The shared session publishers attach their links on. Subscriptions get their own session
     /// each, so one slow consumer cannot exhaust the shared flow window.
-    pub(crate) session: Mutex<SessionHandle<()>>,
+    pub(crate) session: SharedSession,
     /// The sender links attached on that session, owned here rather than by the publisher handle
     /// that attached them. See [`SenderLink`] for why the connection has to own them.
     senders: Mutex<SenderLinks>,
     /// The pump tasks of the subscriptions on this connection, each ending a session of its own.
     pub(crate) pumps: Pumps,
+    /// The detaches of reply links still waiting for the peer's answer.
+    detaching: StdMutex<JoinSet<()>>,
+    /// Tells the client's socket to end; taken by the shutdown.
+    abandon: StdMutex<Option<oneshot::Sender<()>>>,
     pub(crate) closed: AtomicBool,
     pub(crate) container_id: String,
     link_seq: AtomicU64,
@@ -135,8 +151,65 @@ impl AmqpCore {
         // Checked again under the lock: shutdown drains the cache under it, and a link attached
         // afterwards would never be closed.
         self.ensure_open()?;
-        let sender = ConnectedAmqpBroker::attach_sender(self, address).await?;
-        Ok(senders.insert(address, SenderLink::new(sender), &self.runtime))
+        let (sender, ended) = self
+            .session
+            .attach_sender(self.link_name("sender"), address)
+            .await
+            .map_err(|e| AmqpError::Attach {
+                address: address.to_owned(),
+                source: box_err(e),
+            })?;
+        Ok(senders.insert(address, SenderLink::new(sender, ended), &self.runtime))
+    }
+
+    /// Detaches a request's reply link on the side: the request's answer and its limit do not
+    /// wait for the peer's.
+    pub(crate) fn detach_reply_link(&self, receiver: Receiver) {
+        let mut detaching = self
+            .detaching
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while detaching.try_join_next().is_some() {}
+        detaching.spawn_on(
+            async move {
+                match timeout(CLOSE_LIMIT, receiver.detach()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err((_, err))) => {
+                        tracing::debug!(error = %err, "amqp reply receiver detach failed");
+                    }
+                    Err(_) => tracing::debug!("amqp reply receiver detach timed out"),
+                }
+            },
+            &self.runtime,
+        );
+    }
+
+    /// Closes everything inwards - the subscriptions' sessions, the links, the session carrying
+    /// them, then the connection - because each layer has to still be able to route the peer's
+    /// answer to the one inside it. Every step runs even after an earlier one fails, and the
+    /// report is the innermost failure: the outer ones after it are its consequences, not
+    /// independent faults. `step` names the one in progress.
+    async fn close(&self, step: &mut &'static str) -> Result<(), AmqpError> {
+        *step = "the subscriptions' sessions";
+        let sessions_ended = self.pumps.stop_all().await;
+        *step = "the reply links";
+        let mut detaching = mem::take(
+            &mut *self
+                .detaching
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        while detaching.join_next().await.is_some() {}
+        *step = "the publisher links";
+        let senders_result = self.close_senders().await;
+        *step = "the publishers' session";
+        let session_result = self.session.end().await;
+        *step = "the connection";
+        let conn_result = self.close_connection(sessions_ended).await;
+        senders_result?;
+        session_result.map_err(AmqpError::Session)?;
+        conn_result.map_err(|e| AmqpError::Connect(box_err(e)))?;
+        Ok(())
     }
 
     /// Closes the sender links, reporting the first failure once all of them have been
@@ -520,7 +593,7 @@ impl Broker for AmqpBroker {
                     (None, _) => None,
                 };
                 let profile = sasl_profile(self.sasl.as_ref(), &url)?;
-                let stream = open_socket(&url).await?;
+                let (stream, abandon) = Socket::new(open_socket(&url).await?);
 
                 // The client's own `open` reads these off the URL; opening the socket here means
                 // reading them here. The profile is this crate's choice, not the client's: one set
@@ -560,9 +633,11 @@ impl Broker for AmqpBroker {
                     .map_err(|e| AmqpError::Session(box_err(e)))?;
                 Ok::<_, AmqpError>(Link::Amqp(Arc::new(AmqpCore {
                     conn: Mutex::new(conn),
-                    session: Mutex::new(session),
+                    session: SharedSession::own(session, &Handle::current()),
                     senders: Mutex::default(),
                     pumps: Pumps::new(),
+                    detaching: StdMutex::default(),
+                    abandon: StdMutex::new(Some(abandon)),
                     closed: AtomicBool::new(false),
                     container_id,
                     link_seq: AtomicU64::new(0),
@@ -732,26 +807,11 @@ impl ConnectedAmqpBroker {
         }
     }
 
-    /// Attaches a sender link for `address` on the shared publisher session.
-    pub(crate) async fn attach_sender(core: &AmqpCore, address: &str) -> Result<Sender, AmqpError> {
-        let mut session = core.session.lock().await;
-        Sender::attach(&mut session, core.link_name("sender"), address)
-            .await
-            .map_err(|e| AmqpError::Attach {
-                address: address.to_owned(),
-                source: box_err(e),
-            })
-    }
-
     /// Attaches a dynamically addressed receiver (the broker names the source), for
     /// request/reply.
     pub(crate) async fn attach_dynamic_receiver(core: &AmqpCore) -> Result<Receiver, AmqpError> {
-        let mut session = core.session.lock().await;
-        Receiver::builder()
-            .name(core.link_name("reply"))
-            .source(Source::builder().dynamic(true).build())
-            .auto_accept(true)
-            .attach(&mut session)
+        core.session
+            .attach_reply_receiver(core.link_name("reply"))
             .await
             .map_err(|e| AmqpError::Attach {
                 address: "(dynamic)".to_owned(),
@@ -784,22 +844,24 @@ impl ConnectedBroker for ConnectedAmqpBroker {
             }
         };
         core.closed.store(true, Ordering::Release);
-        // Teardown runs inwards - the subscriptions' sessions, the publisher links, then the
-        // session carrying them, then the connection - because each layer has to still be able to
-        // route the peer's answer to the one inside it. Every step runs even after an earlier one
-        // fails, so a stuck link cannot leave the connection open, and the report is the innermost
-        // failure: the outer ones after it are its consequences, not independent faults.
-        let sessions_ended = core.pumps.stop_all().await;
-        let senders_result = core.close_senders().await;
-        let session_result = {
-            let mut session = core.session.lock().await;
-            session.end().await
-        };
-        let conn_result = core.close_connection(sessions_ended).await;
-        senders_result?;
-        session_result.map_err(|e| AmqpError::Session(box_err(e)))?;
-        conn_result.map_err(|e| AmqpError::Connect(box_err(e)))?;
-        Ok(())
+        let mut step = "";
+        let closed = timeout(CLOSE_LIMIT, core.close(&mut step)).await;
+        // After a close the peer answered the client has stopped and there is nothing to tell;
+        // after one it did not, this is what ends the connection and everything waiting on it.
+        let abandon = core
+            .abandon
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(abandon) = abandon {
+            // Refused once the client has closed the socket itself.
+            let _ = abandon.send(());
+        }
+        closed.unwrap_or_else(|_| {
+            Err(AmqpError::Connect(Box::from(format!(
+                "{step} did not close within {CLOSE_LIMIT:?}, so the connection was dropped"
+            ))))
+        })
     }
 }
 

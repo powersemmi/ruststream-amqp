@@ -68,6 +68,8 @@ item's own documentation keeps the detail.
   and [`AmqpError::NotConnected`] for a publisher used afterwards.
 - [Prelude][c-prelude]: [`prelude`], the one glob an `AMQP` service imports.
 - [Errors][c-errors]: [`AmqpError`].
+- [Lost connection][c-lost-connection]: what subscriptions and publishes report after one, and how
+  the service stops for its supervisor to restart it.
 
 ## Subscriptions
 
@@ -138,6 +140,7 @@ crate's extension to the generated document, and `testing` adds the in-process m
 [c-shutdown]: https://powersemmi.github.io/ruststream-amqp/latest/components/broker/shutdown/
 [c-prelude]: https://powersemmi.github.io/ruststream-amqp/latest/components/broker/prelude/
 [c-errors]: https://powersemmi.github.io/ruststream-amqp/latest/components/broker/errors/
+[c-lost-connection]: https://powersemmi.github.io/ruststream-amqp/latest/components/broker/lost-connection/
 [c-subscriptions]: https://powersemmi.github.io/ruststream-amqp/latest/components/subscriptions/
 [c-queue]: https://powersemmi.github.io/ruststream-amqp/latest/components/subscriptions/queue/
 [c-topic]: https://powersemmi.github.io/ruststream-amqp/latest/components/subscriptions/topic/
