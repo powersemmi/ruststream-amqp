@@ -31,7 +31,7 @@ issue() {
 }
 
 # The client verifies the server by the name in the URL, so the stand is reached as `localhost`.
-issue server ca $'basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost'
+issue server ca $'basicConstraints=CA:FALSE\nsubjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth'
 issue client ca $'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth'
 issue stranger stranger-ca $'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth'
 
