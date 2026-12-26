@@ -17,6 +17,7 @@ mod publisher;
 mod sender_links;
 mod session;
 mod settle;
+mod socket;
 mod subscriber;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 mod tls;

@@ -6,8 +6,10 @@ use std::pin::pin;
 use std::time::Duration;
 
 use futures::StreamExt;
+use ruststream::runtime::{HealthState, RustStreamError, SubscriptionEnd};
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Settle, Subscriber,
+    Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, RequestReply,
+    Settle, Subscriber,
 };
 use ruststream_amqp::prelude::{
     AmqpAddress as Address, AppInfo, DefaultSlot, HandlerOutcome, Out, Publish, RustStream,
@@ -172,20 +174,71 @@ async fn a_publish_in_flight_returns_when_the_broker_ends_its_session() {
 #[derive(Debug, Serialize, Deserialize, ruststream_amqp::prelude::Outgoing)]
 struct Order(u32);
 
-fn orders() -> String {
-    address("service.orders")
+/// A service that issues a receipt for every order, on addresses of its own: an order a cut
+/// connection left unsettled comes back to whoever reads its queue next.
+macro_rules! receipts_service {
+    ($name:ident) => {
+        mod $name {
+            use super::*;
+
+            pub(super) fn orders() -> String {
+                address(concat!(stringify!($name), ".orders"))
+            }
+
+            pub(super) fn receipts() -> String {
+                address(concat!(stringify!($name), ".receipts"))
+            }
+
+            #[subscriber(Address::queue(orders()))]
+            pub(super) async fn issue_receipt(
+                order: &Order,
+                Out(out): Out<impl Publisher>,
+            ) -> HandlerOutcome {
+                if out.message(order).to(receipts()).publish().await.is_err() {
+                    return HandlerOutcome::drop();
+                }
+                HandlerOutcome::ack()
+            }
+        }
+    };
 }
 
-fn receipts() -> String {
-    address("service.receipts")
-}
+receipts_service!(shut_down);
+receipts_service!(fail_fast);
+receipts_service!(stays_up);
 
-#[subscriber(Address::queue(orders()))]
-async fn issue_receipt(order: &Order, Out(out): Out<impl Publisher>) -> HandlerOutcome {
-    if out.message(order).to(receipts()).publish().await.is_err() {
-        return HandlerOutcome::drop();
-    }
-    HandlerOutcome::ack()
+/// Starts `app` on a connection through a proxy and cuts it while the handler waits for the
+/// outcome of its publish.
+macro_rules! cut_while_the_handler_publishes {
+    ($url:expr, $service:ident, $end:expr) => {{
+        let watcher = connect($url, stringify!($service)).await;
+        let mut issued = watch(&watcher, &$service::receipts()).await;
+        let proxy = Proxy::start($url).await;
+        let app = answer(
+            RustStream::new(AppInfo::new("receipts", "0.1.0"))
+                .on_subscription_end($end)
+                .with_broker(AmqpBroker::new(proxy.url()), |b| {
+                    b.include($service::issue_receipt).out(DefaultSlot, Publish)
+                })
+                .start(),
+        )
+        .await
+        .expect("the service starts");
+        let sender = watcher.publisher();
+        publish(&sender, &$service::orders(), b"1")
+            .await
+            .expect("publish succeeds");
+        assert_eq!(take(&mut issued).await, b"1");
+
+        // The delivery gets through, and nothing after it: the handler's outcome never arrives.
+        proxy.freeze_after_next_transfer_to_client();
+        publish(&sender, &$service::orders(), b"2")
+            .await
+            .expect("publish succeeds");
+        assert_eq!(take(&mut issued).await, b"2");
+        proxy.cut();
+        app
+    }};
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -193,32 +246,57 @@ async fn a_service_whose_handler_was_publishing_at_the_cut_shuts_down() {
     let Some(url) = live::url("AMQP_TEST_URL") else {
         return;
     };
-    let watcher = connect(&url, "servicew").await;
-    let mut issued = watch(&watcher, &receipts()).await;
-    let proxy = Proxy::start(&url).await;
-    let app = answer(
-        RustStream::new(AppInfo::new("receipts", "0.1.0"))
-            .with_broker(AmqpBroker::new(proxy.url()), |b| {
-                b.include(issue_receipt).out(DefaultSlot, Publish)
-            })
-            .start(),
-    )
-    .await
-    .expect("the service starts");
-    let sender = watcher.publisher();
-    publish(&sender, &orders(), b"1")
-        .await
-        .expect("publish succeeds");
-    assert_eq!(take(&mut issued).await, b"1");
+    let app = cut_while_the_handler_publishes!(&url, shut_down, SubscriptionEnd::Log);
 
-    // The delivery gets through, and nothing after it: the handler's outcome never arrives.
-    proxy.freeze_after_next_transfer_to_client();
-    publish(&sender, &orders(), b"2")
-        .await
-        .expect("publish succeeds");
-    assert_eq!(take(&mut issued).await, b"2");
-    proxy.cut();
+    let _ = answer(app.shutdown()).await;
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_that_fails_fast_stops_by_itself_when_the_connection_is_lost() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let app = cut_while_the_handler_publishes!(&url, fail_fast, SubscriptionEnd::FailFast);
+    let health = app.health();
+
+    answer(app.stopping()).await;
+    let ended = answer(app.shutdown()).await;
+
+    assert!(
+        matches!(ended, Err(RustStreamError::Dispatch(_))),
+        "{ended:?}"
+    );
+    assert!(
+        matches!(health.state(), HealthState::Failed { .. }),
+        "{:?}",
+        health.state()
+    );
+}
+
+/// The default: the subscription is over and leaves the probe's count, and the service stays up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_stays_up_without_its_subscription_when_the_connection_is_lost() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let app = cut_while_the_handler_publishes!(&url, stays_up, SubscriptionEnd::Log);
+    let health = app.health();
+    answer(async {
+        while health.subscriptions().active != 0 {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+
+    assert!(
+        timeout(HELD, app.stopping()).await.is_err(),
+        "the service stays up"
+    );
+    assert!(
+        matches!(health.state(), HealthState::Running),
+        "{:?}",
+        health.state()
+    );
     let _ = answer(app.shutdown()).await;
 }
 
@@ -256,8 +334,125 @@ async fn a_publish_works_again_after_the_peer_detached_the_sender_link() {
         .expect("shutdown succeeds");
 }
 
+/// The limit the requests below are given.
+const LIMIT: Duration = Duration::from_secs(2);
+
+/// Answers every request on `address`.
+async fn responder(url: &str, address: &str) -> JoinHandle<()> {
+    let connected = connect(url, "responder").await;
+    let mut requests = watch(&connected, address).await;
+    tokio::spawn(async move {
+        let answers = connected.publisher();
+        let mut stream = pin!(requests.stream());
+        while let Some(Ok(request)) = stream.next().await {
+            let mut headers = HeaderMap::new();
+            if let Some(id) = request.headers().correlation_id() {
+                headers.insert("correlation-id", id.to_owned());
+            }
+            let reply_to = request
+                .headers()
+                .reply_to()
+                .expect("a reply address")
+                .to_owned();
+            request.ack().await.expect("ack succeeds");
+            answers
+                .publish(
+                    OutgoingMessage::new(&reply_to, b"pong".as_slice()).with_headers(headers),
+                    None,
+                )
+                .await
+                .expect("the reply is published");
+        }
+    })
+}
+
+/// Sends one request through a proxy that `silence` has been told how to silence, and returns
+/// what it answered.
+async fn request_through(
+    case: &str,
+    url: &str,
+    silence: impl FnOnce(&Proxy),
+) -> Result<Vec<u8>, AmqpError> {
+    let target = address(case);
+    let answering = responder(url, &target).await;
+    let proxy = Proxy::start(url).await;
+    let connected = connect(&proxy.url(), case).await;
+    silence(&proxy);
+    let answered = answer(
+        connected
+            .publisher()
+            .request(OutgoingMessage::new(&target, b"ping".as_slice()), LIMIT),
+    )
+    .await;
+    answering.abort();
+    answered.map(|reply| reply.payload().to_vec())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_keeps_its_limit_when_the_peer_is_silent_before_it() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let answered = request_through("request.silent", &url, Proxy::freeze_to_client).await;
+    assert!(
+        matches!(answered, Err(AmqpError::RequestTimeout)),
+        "{answered:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_answers_when_the_peer_goes_silent_after_the_reply() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let answered = request_through(
+        "request.replied",
+        &url,
+        Proxy::freeze_after_next_transfer_to_client,
+    )
+    .await;
+    assert_eq!(answered.expect("the reply arrived"), b"pong");
+}
+
 /// The broker's late answer to an attach nobody waits for any more costs the publishers nothing:
 /// their session stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_works_after_a_request_gave_up_on_a_slow_attach() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let target = address("attach.request");
+    let watcher = connect(&url, "slowreqw").await;
+    let mut arrived = watch(&watcher, &target).await;
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "slowreq").await;
+    let publisher = connected.publisher();
+
+    proxy.freeze_to_client();
+    let answered =
+        answer(publisher.request(OutgoingMessage::new(&target, b"ping".as_slice()), HELD)).await;
+    assert!(
+        matches!(answered, Err(AmqpError::RequestTimeout)),
+        "{:?}",
+        answered.map(|reply| reply.payload().to_vec())
+    );
+    proxy.thaw();
+    // The broker detaches only in answer to the client's detach, which the client sends once it
+    // has taken the late attach.
+    answer(proxy.broker_detached()).await;
+    assert_eq!(
+        proxy.server_detaches(),
+        1,
+        "the link nobody took is detached"
+    );
+
+    answer(publish(&publisher, &target, b"after"))
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived).await, b"after");
+    answer(connected.shutdown()).await.expect("shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_works_after_a_publish_was_dropped_at_a_slow_attach() {
     let Some(url) = live::url("AMQP_TEST_URL") else {
@@ -288,6 +483,107 @@ async fn a_publish_works_after_a_publish_was_dropped_at_a_slow_attach() {
         .expect("publish succeeds");
     assert_eq!(take(&mut arrived).await, b"after");
     answer(connected.shutdown()).await.expect("shutdown");
+}
+
+/// A client that gives the connection up on its own leaves no socket open behind it, though the
+/// service and its publishers are still there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_the_client_gives_up_is_closed() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "garbled").await;
+    let publisher = connected.publisher();
+    publish(&publisher, &address("garbled"), b"warm up")
+        .await
+        .expect("publish succeeds");
+
+    proxy.garble();
+    timeout(Duration::from_secs(2), proxy.client_gone())
+        .await
+        .expect("the client's socket closes");
+    drop(connected);
+}
+
+/// A publish still waiting for its link to attach returns with the shutdown too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_ends_an_attach_a_silent_peer_never_answers() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "silentattach").await;
+
+    proxy.freeze_to_client();
+    let mut attaching = spawn_publish(connected.publisher(), address("silent.attach"));
+    assert!(
+        timeout(HELD, &mut attaching).await.is_err(),
+        "no answer yet"
+    );
+
+    timeout(HUNG, connected.shutdown())
+        .await
+        .expect("shutdown returns")
+        .expect_err("the peer never answered");
+    answer(attaching)
+        .await
+        .expect("the task")
+        .expect_err("the publish fails with the dropped connection");
+}
+
+/// A shutdown that a silent peer holds up ends by dropping the connection, which also returns the
+/// publish still waiting for its outcome.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_returns_when_the_peer_is_silent() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let target = address("silent.shutdown");
+    let watcher = connect(&url, "silentw").await;
+    let mut arrived = watch(&watcher, &target).await;
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "silent").await;
+    let publisher = connected.publisher();
+    publish(&publisher, &target, b"warm up")
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived).await, b"warm up");
+
+    proxy.freeze_to_client();
+    let first = spawn_publish(publisher, target.clone());
+    assert_eq!(take(&mut arrived).await, b"in flight");
+
+    let closed = timeout(HUNG, connected.shutdown())
+        .await
+        .expect("shutdown returns");
+    let Err(AmqpError::Connect(why)) = closed else {
+        panic!("a connection error was expected, got {closed:?}");
+    };
+    let why = why.to_string();
+    assert!(why.contains("the publisher links did not close"), "{why}");
+    answer(first)
+        .await
+        .expect("the task")
+        .expect_err("the publish fails with the dropped connection");
+}
+
+/// A subscription dropped while the peer is silent gives its session up, rather than wait for the
+/// peer's answer to its detach for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_subscription_gives_up_on_a_silent_peer() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "dropped").await;
+    let subscriber = watch(&connected, &address("silent.subscription")).await;
+
+    proxy.freeze_to_client();
+    drop(subscriber);
+    timeout(HUNG, proxy.client_ended_a_session())
+        .await
+        .expect("the session is given up");
 }
 
 #[cfg(feature = "transaction")]

@@ -201,22 +201,25 @@ impl RequestReply for AmqpPublisher {
             Link::InProcess(bus) => return in_process::request(bus, msg, timeout).await,
         };
 
-        // A dynamic receiver per request: the broker names a private reply address that lives
-        // as long as the link. Simple and correct; a shared reply link is a later optimisation.
-        let mut receiver = ConnectedAmqpBroker::attach_dynamic_receiver(core).await?;
-        let reply_to = receiver
-            .source()
-            .as_ref()
-            .and_then(|source| source.address.clone())
-            .ok_or_else(|| AmqpError::Attach {
-                address: "(dynamic)".to_owned(),
-                source: Box::from("the broker did not assign a dynamic reply address"),
-            })?;
         let correlation_id = core.correlation_id();
-
         // The destination is the caller's string and outlives the message the conversion takes.
         let address = msg.name();
+        // Held outside the exchange, so it can be detached once the limit has dropped it.
+        let mut attached = None;
         let exchange = async {
+            // A dynamic receiver per request: the broker names a private reply address that lives
+            // as long as the link. Simple and correct; a shared reply link is a later
+            // optimisation.
+            let receiver =
+                attached.insert(ConnectedAmqpBroker::attach_dynamic_receiver(core).await?);
+            let reply_to = receiver
+                .source()
+                .as_ref()
+                .and_then(|source| source.address.clone())
+                .ok_or_else(|| AmqpError::Attach {
+                    address: "(dynamic)".to_owned(),
+                    source: Box::from("the broker did not assign a dynamic reply address"),
+                })?;
             let mut message = to_amqp_message(msg, None).map_err(Refused::into_error)?;
             let properties = message.properties.get_or_insert_with(Properties::default);
             properties.reply_to = Some(reply_to);
@@ -253,8 +256,8 @@ impl RequestReply for AmqpPublisher {
         let result = tokio::time::timeout(timeout, exchange)
             .await
             .unwrap_or(Err(AmqpError::RequestTimeout));
-        if let Err((_, err)) = receiver.detach().await {
-            tracing::debug!(error = %err, "amqp reply receiver detach failed");
+        if let Some(receiver) = attached {
+            core.detach_reply_link(receiver);
         }
         result
     }

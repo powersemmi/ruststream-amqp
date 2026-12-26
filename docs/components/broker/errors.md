@@ -16,7 +16,7 @@ The client's error behind it is its `source`, so the `fe2o3-amqp` types stay out
 
 | Variant | When |
 |---|---|
-| `Connect` | the URL, the socket, TLS, the login or the AMQP open failed, or the connection failed to close at shutdown |
+| `Connect` | the URL, the socket, TLS, the login or the AMQP open failed, or the connection failed to close at shutdown or in the time it has |
 | `Session` | the broker refused a session, the publishers' or a subscription's |
 | `Attach` | the broker refused a link: a subscription's receiver, a publisher's sender, a request's reply link |
 | `Detach` | a link failed to close at shutdown |

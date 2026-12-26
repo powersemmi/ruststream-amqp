@@ -4,6 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -17,6 +18,10 @@ const TRANSFER: u8 = 0x14;
 const DISPOSITION: u8 = 0x15;
 const DETACH: u8 = 0x16;
 const END: u8 = 0x17;
+/// An empty frame, which a client only takes as a sign of life.
+const HEARTBEAT: [u8; 8] = [0, 0, 0, 8, 2, 0, 0, 0];
+/// A performative AMQP does not define, so the client that reads it gives the connection up.
+const GARBAGE: [u8; 12] = [0, 0, 0, 12, 2, 0, 0, 0, 0x00, 0x53, 0xff, 0x45];
 
 #[derive(Debug, Clone, Copy, Default)]
 struct State {
@@ -36,6 +41,8 @@ struct Seen {
     sender: Option<(u16, u32)>,
     /// Detaches the broker sent to the client.
     server_detaches: usize,
+    /// Ends the client sent towards the broker.
+    client_ends: usize,
     /// Ends the broker sent to the client.
     server_ends: usize,
     /// The client's answer to a detach this proxy asked for is not the broker's to see.
@@ -44,6 +51,10 @@ struct Seen {
     swallow_end: Option<u16>,
     /// The way to the broker of the latest connection.
     to_server: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// The same towards the client.
+    to_client: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Sockets to the client that no longer take anything.
+    clients_gone: usize,
 }
 
 impl Seen {
@@ -168,6 +179,30 @@ impl Proxy {
             .send_modify(|state| state.to_client_frozen = false);
     }
 
+    /// Sends the client of the latest connection a frame it cannot read. The broker's side of the
+    /// connection stays as it is.
+    pub(crate) fn garble(&self) {
+        self.shared
+            .seen()
+            .to_client
+            .as_ref()
+            .expect("a connection is open")
+            .send(GARBAGE.to_vec())
+            .expect("the connection is open");
+    }
+
+    /// Resolves once the client's socket is gone altogether: a socket only closed for writing
+    /// still takes what the proxy goes on sending.
+    pub(crate) async fn client_gone(&self) {
+        while self.shared.seen().clients_gone == 0 {
+            if let Some(to_client) = &self.shared.seen().to_client {
+                // Refused once the writer has ended, which the counter then says.
+                let _ = to_client.send(HEARTBEAT.to_vec());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Resolves once a detach of the broker's has been forwarded to the client. Forwarded is not
     /// yet read: it is ahead of everything the broker sends next.
     pub(crate) async fn broker_detached(&self) {
@@ -180,6 +215,13 @@ impl Proxy {
         self.shared
             .until(|seen| seen.server_detaches > 0 && seen.swallow_detach.is_none())
             .await;
+    }
+
+    /// Resolves once the client has sent an end of a session.
+    pub(crate) async fn client_ended_a_session(&self) {
+        while self.shared.seen().client_ends == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub(crate) fn server_detaches(&self) -> usize {
@@ -222,7 +264,11 @@ async fn connection(client: TcpStream, upstream: SocketAddr, shared: Arc<Shared>
     let (server_read, server_write) = server.into_split();
     let (to_server, server_frames) = mpsc::unbounded_channel();
     let (to_client, client_frames) = mpsc::unbounded_channel();
-    shared.seen().to_server = Some(to_server.clone());
+    {
+        let mut seen = shared.seen();
+        seen.to_server = Some(to_server.clone());
+        seen.to_client = Some(to_client.clone());
+    }
 
     let mut readers = JoinSet::new();
     readers.spawn(read(client_read, to_server, Arc::clone(&shared), true));
@@ -299,9 +345,12 @@ fn inspect(seen: &mut Seen, frame: &[u8]) -> bool {
                 return true;
             }
         }
-        Some((channel, END, _)) if seen.swallow_end == Some(channel) => {
-            seen.swallow_end = None;
-            return true;
+        Some((channel, END, _)) => {
+            if seen.swallow_end == Some(channel) {
+                seen.swallow_end = None;
+                return true;
+            }
+            seen.client_ends += 1;
         }
         _ => {}
     }
@@ -332,6 +381,9 @@ async fn write(
             }
         }
         if to.write_all(&frame).await.is_err() {
+            if towards_client {
+                shared.seen().clients_gone += 1;
+            }
             break;
         }
         if towards_client {
