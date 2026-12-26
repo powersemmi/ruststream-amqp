@@ -144,6 +144,15 @@ path = "examples/manual/amqp_broker_startup.rs"
 required-features = ["testing"]
 
 [[example]]
+name = "amqp_broker_lost_connection"
+required-features = ["testing"]
+
+[[example]]
+name = "manual_amqp_broker_lost_connection"
+path = "examples/manual/amqp_broker_lost_connection.rs"
+required-features = ["testing"]
+
+[[example]]
 name = "amqp_broker_shutdown"
 required-features = ["testing"]
 

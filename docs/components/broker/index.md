@@ -19,6 +19,7 @@ The settings that follow it are builder steps too: the [authentication](./securi
 At startup the runtime connects the broker and receives a [`ConnectedAmqpBroker`](api:ruststream_amqp::ConnectedAmqpBroker).
 The [connect](./startup.md) opens the socket, authenticates and opens the AMQP connection, so a broker that is unreachable or refuses the service fails startup instead of the first publish.
 Every subscription and every publisher of the service runs on that one connection.
+The broker does not reconnect it: see [Lost connection](./lost-connection.md).
 At [shutdown](./shutdown.md) the runtime closes the connection, and the connected form is consumed with it.
 
 `#[subscriber("orders")]` opens the address `orders` as it is written, without a terminus capability.
