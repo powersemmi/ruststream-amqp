@@ -11,6 +11,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until};
 use url::Url;
 
 const ATTACH: u8 = 0x12;
@@ -23,6 +24,9 @@ const HEARTBEAT: [u8; 8] = [0, 0, 0, 8, 2, 0, 0, 0];
 /// A performative AMQP does not define, so the client that reads it gives the connection up.
 const GARBAGE: [u8; 12] = [0, 0, 0, 12, 2, 0, 0, 0, 0x00, 0x53, 0xff, 0x45];
 
+/// A frame and when it reached the proxy.
+type Frame = (Instant, Vec<u8>);
+
 #[derive(Debug, Clone, Copy, Default)]
 struct State {
     /// Raised by a cut: every connection opened before it closes.
@@ -33,6 +37,8 @@ struct State {
     freeze_after_transfer: bool,
     /// The broker's outcomes are dropped; everything else goes through.
     outcomes_withheld: bool,
+    /// How long every frame is on its way, in each direction.
+    delay: Duration,
 }
 
 #[derive(Debug, Default)]
@@ -50,9 +56,9 @@ struct Seen {
     /// The same for an end this proxy asked for, by channel.
     swallow_end: Option<u16>,
     /// The way to the broker of the latest connection.
-    to_server: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    to_server: Option<mpsc::UnboundedSender<Frame>>,
     /// The same towards the client.
-    to_client: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    to_client: Option<mpsc::UnboundedSender<Frame>>,
     /// Sockets to the client that no longer take anything.
     clients_gone: usize,
 }
@@ -68,7 +74,7 @@ impl Seen {
         self.to_server
             .as_ref()
             .expect("a connection is open")
-            .send(frame)
+            .send((Instant::now(), frame))
             .expect("the connection is open");
     }
 }
@@ -172,6 +178,12 @@ impl Proxy {
             .send_modify(|state| state.outcomes_withheld = true);
     }
 
+    /// Puts the broker `delay` away: every frame takes that long in each direction, however many
+    /// are on their way.
+    pub(crate) fn delay(&self, delay: Duration) {
+        self.shared.state.send_modify(|state| state.delay = delay);
+    }
+
     /// Forwards what was held back.
     pub(crate) fn thaw(&self) {
         self.shared
@@ -187,7 +199,7 @@ impl Proxy {
             .to_client
             .as_ref()
             .expect("a connection is open")
-            .send(GARBAGE.to_vec())
+            .send((Instant::now(), GARBAGE.to_vec()))
             .expect("the connection is open");
     }
 
@@ -197,7 +209,7 @@ impl Proxy {
         while self.shared.seen().clients_gone == 0 {
             if let Some(to_client) = &self.shared.seen().to_client {
                 // Refused once the writer has ended, which the counter then says.
-                let _ = to_client.send(HEARTBEAT.to_vec());
+                let _ = to_client.send((Instant::now(), HEARTBEAT.to_vec()));
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -315,7 +327,7 @@ async fn frame(from: &mut OwnedReadHalf) -> Option<Vec<u8>> {
 
 async fn read(
     mut from: OwnedReadHalf,
-    to: mpsc::UnboundedSender<Vec<u8>>,
+    to: mpsc::UnboundedSender<Frame>,
     shared: Arc<Shared>,
     from_client: bool,
 ) {
@@ -324,7 +336,7 @@ async fn read(
             shared.moved.notify_waiters();
             continue;
         }
-        if to.send(frame).is_err() {
+        if to.send((Instant::now(), frame)).is_err() {
             break;
         }
     }
@@ -359,13 +371,17 @@ fn inspect(seen: &mut Seen, frame: &[u8]) -> bool {
 
 async fn write(
     mut to: OwnedWriteHalf,
-    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut frames: mpsc::UnboundedReceiver<Frame>,
     shared: Arc<Shared>,
     generation: u64,
     towards_client: bool,
 ) {
     let mut state = shared.state.subscribe();
-    while let Some(frame) = frames.recv().await {
+    while let Some((arrived, frame)) = frames.recv().await {
+        let delay = state.borrow().delay;
+        if !delay.is_zero() {
+            sleep_until(arrived + delay).await;
+        }
         if towards_client {
             // A cut ends the wait without letting the held frame through.
             let now = state

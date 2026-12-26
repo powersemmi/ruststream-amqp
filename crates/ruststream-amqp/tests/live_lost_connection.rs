@@ -568,6 +568,29 @@ async fn a_shutdown_returns_when_the_peer_is_silent() {
         .expect_err("the publish fails with the dropped connection");
 }
 
+/// A distant broker that answers everything is not a silent one, however many links the shutdown
+/// has to close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_closes_many_links_to_a_distant_broker() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "distant").await;
+    let publisher = connected.publisher();
+    for index in 0..64 {
+        publish(&publisher, &address(&format!("distant.{index}")), b"kept")
+            .await
+            .expect("publish succeeds");
+    }
+
+    // One round trip after another, the 64 closes would take more than six seconds.
+    proxy.delay(Duration::from_millis(50));
+    answer(connected.shutdown())
+        .await
+        .expect("the broker answered every close");
+}
+
 /// A subscription dropped while the peer is silent gives its session up, rather than wait for the
 /// peer's answer to its detach for ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

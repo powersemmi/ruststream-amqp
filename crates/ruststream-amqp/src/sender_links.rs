@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fe2o3_amqp::Sender;
 use fe2o3_amqp::link::{ErrorRecovery, LinkStateError, SendError};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -234,10 +236,18 @@ impl SenderLinks {
 
     /// Closes every link, reporting the first failure once all of them have been attempted, and
     /// waits for the closes already in progress.
+    ///
+    /// The links close together: each close is a round trip, and a full cache of them one after
+    /// another would outlast the shutdown's limit on a broker that is only far away.
     pub(crate) async fn close(mut self) -> Result<(), AmqpError> {
+        let mut closes: FuturesUnordered<_> = self
+            .links
+            .into_iter()
+            .map(async |(address, cached)| cached.link.close(&address).await)
+            .collect();
         let mut first_error = None;
-        for (address, cached) in self.links {
-            if let Err(err) = cached.link.close(&address).await {
+        while let Some(closed) = closes.next().await {
+            if let Err(err) = closed {
                 first_error.get_or_insert(err);
             }
         }
