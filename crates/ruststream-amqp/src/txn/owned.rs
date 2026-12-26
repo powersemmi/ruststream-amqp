@@ -7,13 +7,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use fe2o3_amqp::transaction::{OwnedTransaction, TransactionDischarge, TransactionPosting};
+use fe2o3_amqp::transaction::TransactionPosting;
 use ruststream::{OutgoingFor, OwnedTransactions, PublishOutcome, Take, Transaction};
 use tracing::warn;
 
-use super::{AmqpTxnPublisher, Transport, declare};
+use super::{AmqpTxnPublisher, Declaration, Transport, declare, post_failure};
 use crate::broker::AmqpCore;
-use crate::error::{AmqpError, box_err};
+use crate::error::AmqpError;
 #[cfg(feature = "testing")]
 use crate::in_process::OwnedBuffer;
 use crate::message::{fill, framed, keep};
@@ -99,7 +99,7 @@ enum Open {
 /// A transaction declared on the live connection, on a control link of its own.
 struct Declared {
     core: Arc<AmqpCore>,
-    txn: OwnedTransaction,
+    txn: Declaration,
     /// How many messages were posted under it, for the warning a dropped one logs.
     posted: usize,
 }
@@ -196,13 +196,8 @@ impl Transaction for AmqpTransaction {
         fill(&mut message, msg);
         let txn = &live.txn;
         let outcome = sender
-            .with(async |sender| {
-                txn.post(sender, message)
-                    .await
-                    .map_err(|e| AmqpError::Publish {
-                        address: address.to_owned(),
-                        source: box_err(e),
-                    })
+            .send(address, async |sender| {
+                txn.txn.post(sender, message).await.map_err(post_failure)
             })
             .await?;
         accepted(outcome, address)?;
@@ -222,9 +217,7 @@ impl Transaction for AmqpTransaction {
         match self.into_open() {
             Open::Amqp(Declared { core, txn, .. }) => {
                 core.ensure_open()?;
-                txn.commit()
-                    .await
-                    .map_err(|e| AmqpError::Transaction(e.to_string()))
+                txn.commit().await
             }
             #[cfg(feature = "testing")]
             Open::InProcess(buffer) => buffer.commit(),
@@ -242,9 +235,7 @@ impl Transaction for AmqpTransaction {
         match self.into_open() {
             Open::Amqp(Declared { core, txn, .. }) => {
                 core.ensure_open()?;
-                txn.rollback()
-                    .await
-                    .map_err(|e| AmqpError::Transaction(e.to_string()))
+                txn.rollback().await
             }
             #[cfg(feature = "testing")]
             Open::InProcess(buffer) => buffer.abort(),
