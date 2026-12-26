@@ -14,7 +14,7 @@ Request-reply is part of `AMQP` 1.0, and [`AmqpPublisher`](../publishing/index.m
 A request attaches a receiver link with a dynamic source, and the broker names a private address for that link.
 The message goes out with that address in `reply-to` and a fresh id in `correlation-id`.
 The call resolves with the first message on the link whose `correlation-id` matches, so a late answer to an earlier request is ignored.
-With no match inside the timeout the call returns `RequestTimeout`.
+The timeout covers the whole exchange, the attach of both links included, and with no match inside it the call returns `RequestTimeout`.
 The reply link is detached either way, so each request costs a link attach and a detach on top of the two messages.
 
 A handler asks through a slot it binds as `Out<impl RequestReply>`.
