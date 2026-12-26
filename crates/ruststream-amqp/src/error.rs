@@ -39,6 +39,9 @@ pub enum AmqpError {
 
     /// The transport failed while sending a message: the connection or its session ended, or the
     /// peer detached the link. The message may have reached the broker all the same.
+    ///
+    /// When the broker ends the session and keeps the connection, the publishes waiting at that
+    /// moment return this error and the next publish opens a new session.
     #[error("amqp publish error to '{address}': {source}")]
     Publish {
         /// The address the message was published to.

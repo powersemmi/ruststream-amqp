@@ -21,6 +21,18 @@ A [transaction](../transactions/index.md) step waiting for the broker returns an
 A later publish returns an error, and so does a [request](../request-reply/index.md).
 A service that only publishes learns of the loss from these errors.
 
+## A session the broker ends
+
+The publishers of a connection share one session, and the broker may end it while the connection stays up.
+RabbitMQ 4 does so when a user publishes where it may not write.
+
+The refused publish returns [`AmqpError::Attach`](api:ruststream_amqp::AmqpError::Attach) when the broker refuses its link, as RabbitMQ does for an exchange, and [`AmqpError::Publish`](api:ruststream_amqp::AmqpError::Publish) when it refuses the message, as for a topic key.
+Every publish waiting for its outcome at that moment returns `AmqpError::Publish`.
+One of those may have reached the broker, and the crate sends none of them again.
+The next publish opens a new session on the same connection, and each address attaches its link again on its first publish.
+The subscriptions read on.
+A [transaction](../transactions/index.md) open at that moment is lost: its publishes and its commit return errors, and the next transaction works.
+
 ## Restarting
 
 Tell the service to stop when a subscription ends: [`SubscriptionEnd::FailFast`](api:ruststream::runtime::SubscriptionEnd::FailFast).

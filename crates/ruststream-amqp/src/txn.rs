@@ -18,10 +18,12 @@
 use std::fmt;
 use std::future::{Future, ready};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use fe2o3_amqp::link::{ErrorRecovery, LinkStateError};
+use fe2o3_amqp::link::{DetachError, ErrorRecovery, LinkStateError};
 use fe2o3_amqp::transaction::{
-    OwnedTransaction, PostError, TransactionDischarge, TransactionPosting,
+    ControllerSendError, OwnedDischargeError, OwnedTransaction, PostError, TransactionDischarge,
+    TransactionPosting,
 };
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
@@ -39,8 +41,8 @@ use crate::error::AmqpError;
 use crate::in_process::TxnBuffer;
 use crate::message::{fill, framed, keep};
 use crate::publisher::accepted;
-use crate::sender_links::SendFailure;
-use crate::session::{Ended, reason};
+use crate::sender_links::{SendFailure, stops_the_session};
+use crate::session::{Ended, Watch, reason};
 
 mod owned;
 
@@ -226,9 +228,11 @@ impl Publisher for AmqpTxnPublisher {
         let address = msg.name();
         let (mut message, msg) = keep(framed(&msg, None), msg)?;
         let (sender, msg) = keep(live.core.sender_for(address).await, msg)?;
+        let txn = live.txn.lock().await;
+        let alive = txn.as_ref().map_or(Ok(()), |txn| txn.ensure_alive(address));
+        let ((), msg) = keep(alive, msg)?;
         fill(&mut message, msg);
 
-        let txn = live.txn.lock().await;
         if let Some(txn) = txn.as_ref() {
             let outcome = sender
                 .send(address, async |sender| {
@@ -247,33 +251,74 @@ impl Publisher for AmqpTxnPublisher {
 struct Declaration {
     txn: OwnedTransaction,
     ended: Ended,
+    /// Set once the session that carried the transaction is over.
+    lost: Arc<AtomicBool>,
 }
 
 impl Declaration {
+    /// Refuses a post once the transaction is gone with its session: the link a publish gets by
+    /// then is on another session, where the transaction's id means nothing.
+    fn ensure_alive(&self, address: &str) -> Result<(), AmqpError> {
+        if self.lost.load(Ordering::Acquire) {
+            return Err(AmqpError::Publish {
+                address: address.to_owned(),
+                source: Box::from("the transaction was lost with the session that carried it"),
+            });
+        }
+        Ok(())
+    }
+
     async fn commit(mut self) -> Result<(), AmqpError> {
-        until_ended(self.txn.commit(), &mut self.ended).await
+        until_ended(self.txn.commit(), &mut self.ended, discharge_stopped).await
     }
 
     async fn rollback(mut self) -> Result<(), AmqpError> {
-        until_ended(self.txn.rollback(), &mut self.ended).await
+        until_ended(self.txn.rollback(), &mut self.ended, discharge_stopped).await
     }
 }
 
-/// Runs a round trip on a control link until the broker answers or the session ends.
+fn discharge_stopped(error: &OwnedDischargeError) -> bool {
+    match error {
+        OwnedDischargeError::ControllerSendError(error) => send_stopped(error),
+        OwnedDischargeError::DetachError(error) => {
+            matches!(error, DetachError::SessionStopped(_))
+        }
+    }
+}
+
+fn send_stopped(error: &ControllerSendError) -> bool {
+    match error {
+        ControllerSendError::LinkStateError(e) => stops_the_session(e.recovery()),
+        ControllerSendError::Detached(e) => matches!(e, DetachError::SessionStopped(_)),
+        _ => false,
+    }
+}
+
+/// Runs a round trip on a control link until the broker answers or the session ends. A failure
+/// `stopped` recognises as the session's end returns once the session's owner has told of it, as a
+/// publish does.
 async fn until_ended<T, E>(
     call: impl Future<Output = Result<T, E>>,
     ended: &mut Ended,
+    stopped: impl FnOnce(&E) -> bool,
 ) -> Result<T, AmqpError>
 where
     E: fmt::Display,
 {
-    tokio::select! {
+    let failed = tokio::select! {
         biased;
-        answer = call => answer.map_err(|e| AmqpError::Transaction(e.to_string())),
-        ended = ended => Err(AmqpError::Transaction(
+        answer = call => match answer {
+            Ok(value) => return Ok(value),
+            Err(failed) => failed,
+        },
+        ended = &mut *ended => return Err(AmqpError::Transaction(
             LinkStateError::SessionStopped(reason(ended)).to_string(),
         )),
+    };
+    if stopped(&failed) {
+        let _ = ended.await;
     }
+    Err(AmqpError::Transaction(failed.to_string()))
 }
 
 /// Why a post failed, and whether the link it went over is gone with it.
@@ -289,7 +334,7 @@ fn post_failure(error: PostError) -> SendFailure {
 /// Declares a broker-side transaction on a control link of its own, which the transaction owns
 /// and closes when it is discharged.
 async fn declare(core: &AmqpCore) -> Result<Declaration, AmqpError> {
-    let (controller, mut ended) = core
+    let (controller, Watch { mut ended, lost }) = core
         .session
         .attach_controller(core.link_name("txn"))
         .await
@@ -297,6 +342,7 @@ async fn declare(core: &AmqpCore) -> Result<Declaration, AmqpError> {
     let mut txn = until_ended(
         OwnedTransaction::declare_with_controller(controller, None),
         &mut ended,
+        send_stopped,
     )
     .await?;
     // The client rolls back a transaction dropped undischarged from its destructor, waiting on
@@ -304,7 +350,7 @@ async fn declare(core: &AmqpCore) -> Result<Declaration, AmqpError> {
     // Here that happens when a discharge failed and no outcome comes, or when a publisher goes
     // away holding an open transaction, so the rollback is sent without the wait.
     txn.set_rollback_on_drop_trials(0);
-    Ok(Declaration { txn, ended })
+    Ok(Declaration { txn, ended, lost })
 }
 
 impl TransactionalPublisher for AmqpTxnPublisher {

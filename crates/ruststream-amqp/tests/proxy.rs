@@ -16,6 +16,7 @@ use url::Url;
 
 const ATTACH: u8 = 0x12;
 const TRANSFER: u8 = 0x14;
+const FLOW: u8 = 0x13;
 const DISPOSITION: u8 = 0x15;
 const DETACH: u8 = 0x16;
 const END: u8 = 0x17;
@@ -33,10 +34,10 @@ struct State {
     generation: u64,
     /// Frames to the client are held back; the sockets stay open.
     to_client_frozen: bool,
+    /// The performatives the broker sends that are dropped, a bit for each code.
+    withheld: u64,
     /// Freeze as soon as the next transfer to the client has been forwarded.
     freeze_after_transfer: bool,
-    /// The broker's outcomes are dropped; everything else goes through.
-    outcomes_withheld: bool,
     /// How long every frame is on its way, in each direction.
     delay: Duration,
 }
@@ -175,7 +176,15 @@ impl Proxy {
     pub(crate) fn withhold_outcomes(&self) {
         self.shared
             .state
-            .send_modify(|state| state.outcomes_withheld = true);
+            .send_modify(|state| state.withheld |= 1 << DISPOSITION);
+    }
+
+    /// Drops the broker's answers to the attaches from here on, so an attach stays unanswered
+    /// while the rest of the traffic goes through.
+    pub(crate) fn withhold_attaches(&self) {
+        self.shared
+            .state
+            .send_modify(|state| state.withheld |= 1 << ATTACH | 1 << FLOW);
     }
 
     /// Puts the broker `delay` away: every frame takes that long in each direction, however many
@@ -184,11 +193,13 @@ impl Proxy {
         self.shared.state.send_modify(|state| state.delay = delay);
     }
 
-    /// Forwards what was held back.
+    /// Forwards what was frozen, and every outcome and attach from here on. What was dropped
+    /// meanwhile is gone.
     pub(crate) fn thaw(&self) {
-        self.shared
-            .state
-            .send_modify(|state| state.to_client_frozen = false);
+        self.shared.state.send_modify(|state| {
+            state.to_client_frozen = false;
+            state.withheld = 0;
+        });
     }
 
     /// Sends the client of the latest connection a frame it cannot read. The broker's side of the
@@ -219,6 +230,11 @@ impl Proxy {
     /// yet read: it is ahead of everything the broker sends next.
     pub(crate) async fn broker_detached(&self) {
         self.shared.until(|seen| seen.server_detaches > 0).await;
+    }
+
+    /// Resolves once the broker's end of a session has been forwarded to the client.
+    pub(crate) async fn broker_ended_a_session(&self) {
+        self.shared.until(|seen| seen.server_ends > 0).await;
     }
 
     /// Resolves once the client has answered the detach this proxy asked for, so it has read it.
@@ -392,7 +408,8 @@ async fn write(
             if now.generation != generation {
                 break;
             }
-            if now.outcomes_withheld && matches!(performative(&frame), Some((_, DISPOSITION, _))) {
+            let code = performative(&frame).map(|(_, code, _)| code);
+            if code.is_some_and(|code| code < 64 && now.withheld & (1 << code) != 0) {
                 continue;
             }
         }
@@ -417,6 +434,7 @@ async fn write(
                 }
                 Some((_, END, _)) => {
                     shared.seen().server_ends += 1;
+                    shared.moved.notify_waiters();
                     false
                 }
                 _ => false,

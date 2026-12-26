@@ -20,7 +20,7 @@ The client's error behind it is its `source`, so the `fe2o3-amqp` types stay out
 | `Session` | the broker refused a session, the publishers' or a subscription's |
 | `Attach` | the broker refused a link: a subscription's receiver, a publisher's sender, a request's reply link |
 | `Detach` | a link failed to close at shutdown |
-| `Publish` | the connection or its session ended, or the broker detached the link, while a message was sent; the message may have reached the broker |
+| `Publish` | the connection or its session ended, or the broker detached the link, while a message was sent; the message may have reached the broker. After [a session the broker ends](./lost-connection.md#a-session-the-broker-ends) the next publish opens another |
 | `PublishNotAccepted` | the broker settled a published message as rejected, released or modified, so the message is not on the broker |
 | `UnsupportedHeader` | a [header](../publishing/headers.md) that rides the `properties` section has a value its property cannot hold: `reply-to` or the partition key that is not UTF-8, a `content-type` that is not ASCII; the message is not sent |
 | `Receive` | the connection failed while a subscription received |
