@@ -21,9 +21,9 @@ ruststream = { version = "0.8", default-features = false, features = ["tokio"] }
 
 # The two move together: the client's public API is written in the types crate, so a version of
 # `fe2o3-amqp-types` the client was not built against gives every message and terminus type a
-# second, incompatible copy. The client's floor is 0.18.2: before it, a send whose delivery the peer
-# settled at once could wait forever for an outcome the client had already dropped.
-fe2o3-amqp = "0.18.2"
+# second, incompatible copy. The client's floor is 0.18.3: the first release whose send errors say
+# whether the link can carry another message.
+fe2o3-amqp = "0.18.3"
 fe2o3-amqp-types = "0.18"
 # The client's own encoder: a described value a peer puts in `application-properties` has no text
 # form, and its `AMQP` encoding is the one byte form that keeps it whole.

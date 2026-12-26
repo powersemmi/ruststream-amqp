@@ -131,7 +131,7 @@ impl Proxy {
             }
         });
         Self {
-            url: url.into(),
+            url: url.to_string(),
             shared,
         }
     }
