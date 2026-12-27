@@ -285,6 +285,32 @@ async fn a_dropped_publisher_leaves_the_connection_usable() {
     connected.shutdown().await.expect("shutdown succeeds");
 }
 
+/// The stand's broker creates nothing under `closed.`, so it has no such address for a sender or a
+/// receiver, and an address it accepts fails no publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_address_is_reported_as_not_found() {
+    let Some(url) = test_url() else { return };
+    let connected = connect(&url).await;
+    let address = format!("closed.{}", unique("missing"));
+
+    let (refused, _) = connected
+        .publisher()
+        .publish(OutgoingMessage::new(&address, b"order".as_slice()), None)
+        .await
+        .expect_err("the broker has no such address")
+        .into_parts();
+    assert!(refused.is_address_not_found(), "{refused}");
+
+    let refused = connected
+        .subscribe_address(AmqpAddress::queue(&address))
+        .await
+        .map(drop)
+        .expect_err("the broker has no such address");
+    assert!(refused.is_address_not_found(), "{refused}");
+
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
 /// The address Artemis carries an undeliverable message to when the deployment configures no
 /// other, which is the policy behind `nack(requeue = false)` on this stand.
 const DEAD_LETTER_QUEUE: &str = "DLQ";
