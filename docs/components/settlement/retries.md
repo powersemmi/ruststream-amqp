@@ -16,7 +16,7 @@ A delivery whose message carries the AMQP `header` section reports the broker's 
 A message this crate published carries no `header` section, so the broker has counted nothing for it, and the count is [`RETRY_COUNT_HEADER`](api:ruststream::runtime::RETRY_COUNT_HEADER) instead.
 Under a cap, a `retry` of such a message is the runtime's copy, not the broker's redelivery: the runtime rejects the delivery and publishes it again to the subscription's address at once, with the header incremented.
 A delivery that reaches the cap is not retried: it goes to the [dead-letter address](./dead-letters.md), or is rejected where the registration names none.
-A `retry` on a registration with no cap stays the broker's own redelivery, and nothing limits it.
+A `retry` on a registration with no cap stays the broker's own redelivery, and only the broker's own limit, if it has one, ends it: Artemis stops after [`max-delivery-attempts`](https://artemis.apache.org/components/artemis/documentation/latest/undelivered-messages.html), 10 by default.
 The runtime rejects every original it replaces with a copy, so a broker that dead-letters rejected deliveries keeps those originals: ActiveMQ Artemis moves them to its `DLQ` address by default.
 The copies leave through the [retry publisher](./out-retry.md) of the registration.
 

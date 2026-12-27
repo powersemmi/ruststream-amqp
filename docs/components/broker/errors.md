@@ -41,7 +41,8 @@ The enum is `#[non_exhaustive]`, so a `match` on it ends with a wildcard arm.
 ## Example
 
 The handler sends each shipment to the warehouse address its order names.
-A shipment the broker refuses drops the order, since sending it again meets the same answer; any other failure retries it.
+A shipment the broker refuses drops the order, since sending it again meets the same answer.
+Any other failure retries it, five deliveries at most, and then the order goes to `orders.dead`, which the service reads.
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">
@@ -49,10 +50,16 @@ A shipment the broker refuses drops the order, since sending it again meets the 
 ```rust reference="examples/amqp_broker_errors.rs#handler"
 ```
 
+```rust reference="examples/amqp_broker_errors.rs#app"
+```
+
 </TabItem>
 <TabItem value="manual" label="Manual">
 
 ```rust reference="examples/manual/amqp_broker_errors.rs#handler"
+```
+
+```rust reference="examples/manual/amqp_broker_errors.rs#app"
 ```
 
 </TabItem>
