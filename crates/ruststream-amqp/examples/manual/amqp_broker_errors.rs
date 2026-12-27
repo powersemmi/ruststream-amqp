@@ -3,9 +3,13 @@
 //!
 //! ```text
 //! cargo test --example manual_amqp_broker_errors --features testing,asyncapi
+//! just brokers-up
+//! AMQP_TEST_URL=amqp://artemis:artemis@127.0.0.1:5672 RUSTSTREAM_REQUIRE_LIVE=1 \
+//!     cargo test --example manual_amqp_broker_errors --features testing,asyncapi
 //! ```
 
 use std::error::Error;
+use std::future::{Future, ready};
 use std::process::ExitCode;
 
 use ruststream::runtime::cli::run_main;
@@ -13,6 +17,10 @@ use ruststream::schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use ruststream_amqp::prelude::*;
+
+#[cfg(test)]
+#[path = "../../tests/live/mod.rs"]
+mod live;
 
 // --8<-- [start:handler]
 struct Ship;
@@ -45,9 +53,10 @@ where
     }
 }
 
-/// Whether the broker settled the message with an outcome other than accepted. Sending it again
-/// meets the same answer, while a connection that failed under the publish may be back by the next
-/// attempt.
+/// Whether the broker settled the message with an outcome other than accepted, so sending it again
+/// meets the same answer. The crate does not reconnect: an order retried on a lost connection stays
+/// unsettled and comes back after a restart. A session the broker ended opens anew on the next
+/// publish, while an address that does not exist fails every attempt, until the cap ends it.
 fn refused_by_the_broker(err: &(dyn Error + 'static)) -> bool {
     let mut cause = Some(err);
     while let Some(err) = cause {
@@ -58,21 +67,45 @@ fn refused_by_the_broker(err: &(dyn Error + 'static)) -> bool {
     }
     false
 }
+
+/// Shows the operator the orders that ran out of attempts.
+struct OnDeadLetter;
+
+impl Handle<Order> for OnDeadLetter {
+    fn handle(
+        &self,
+        order: &Order,
+        _outs: &(),
+        _ctx: &mut Context<'_>,
+    ) -> impl Future<Output = Result<(), HandlerOutcome>> {
+        tracing::error!(order.id, "order dead-lettered");
+        ready(Ok(()))
+    }
+}
 // --8<-- [end:handler]
 
-fn app() -> impl App<State = ()> {
-    RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
-        AmqpBroker::new("amqp://artemis:artemis@localhost:5672"),
-        |b| {
-            let ship = subscriber(AmqpAddress::queue("orders"), Ship);
-            b.include(ship.build()).out(DefaultSlot, Publish)
-        },
-    )
+// --8<-- [start:app]
+/// The service on the broker at `url`.
+fn app(url: &str) -> impl App<State = ()> + use<> {
+    RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(AmqpBroker::new(url), |b| {
+        let ship = subscriber(AmqpAddress::queue("orders"), Ship);
+        // Five deliveries of one order, the first included, then "orders.dead".
+        b.include(ship.build())
+            .max_attempts(nonzero!(5u32))
+            .dead_letter("orders.dead")
+            .out(DefaultSlot, Publish)
+            .include(subscriber(AmqpAddress::queue("orders.dead"), OnDeadLetter).build())
+    })
+}
+// --8<-- [end:app]
+
+fn service() -> impl App<State = ()> {
+    app("amqp://artemis:artemis@localhost:5672")
 }
 
 // What `#[ruststream::app]` writes: the command line on a multi-threaded Tokio runtime.
 fn main() -> ExitCode {
-    run_main(app)
+    run_main(service)
 }
 
 /// An order names the warehouse address its shipment goes to.
@@ -116,11 +149,14 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_amqp::prelude::*;
 
-    use super::{Order, Shipment, app};
+    use super::{Order, Shipment, app, live};
+
+    // In process nothing connects, so the address is never dialled.
+    const IN_PROCESS: &str = "amqp://broker.internal:5672";
 
     #[tokio::test]
     async fn a_shipment_the_broker_accepts_acks_the_order() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::start(app()).await?;
+        let tb = TestApp::start(app(IN_PROCESS)).await?;
         let order = Order {
             id: 7,
             warehouse: "warehouse.north".to_owned(),
@@ -140,7 +176,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_shipment_the_broker_refuses_drops_the_order() -> Result<(), Box<dyn Error>> {
-        let tb = TestApp::start(app()).await?;
+        let tb = TestApp::start(app(IN_PROCESS)).await?;
         // The empty address names no node, and the broker rejects a message sent to it.
         let order = Order {
             id: 8,
@@ -152,6 +188,32 @@ mod tests {
             .subscriber("orders")
             .assert_called_once()
             .settled(HandlerOutcome::drop());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_order_that_fails_every_time_ends_on_the_dead_letters() -> Result<(), Box<dyn Error>>
+    {
+        let Some(url) = live::url("AMQP_TEST_URL") else {
+            return Ok(());
+        };
+        let tb = TestApp::start_live(app(&url)).await?;
+        // The stand's broker creates no `closed.` address, so every attempt to attach to it fails.
+        let order = Order {
+            id: 9,
+            warehouse: "closed.north".to_owned(),
+        };
+        tb.broker::<AmqpBroker>().message(&order).publish().await?;
+
+        tb.broker::<AmqpBroker>()
+            .subscriber("orders")
+            .assert_called(5);
+        tb.broker::<AmqpBroker>()
+            .subscriber("orders.dead")
+            .assert_called_once()
+            .with(&order)
+            .settled(HandlerOutcome::ack());
+        tb.shutdown().await?;
         Ok(())
     }
 
