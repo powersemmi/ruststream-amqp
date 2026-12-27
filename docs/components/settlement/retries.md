@@ -19,6 +19,8 @@ A delivery that reaches the cap is not retried: it goes to the [dead-letter addr
 A `retry` on a registration with no cap stays the broker's own redelivery, and only the broker's own limit, if it has one, ends it: Artemis stops after [`max-delivery-attempts`](https://artemis.apache.org/components/artemis/documentation/latest/undelivered-messages.html), 10 by default.
 The runtime rejects every original it replaces with a copy, so a broker that dead-letters rejected deliveries keeps those originals: ActiveMQ Artemis moves them to its `DLQ` address by default.
 The copies leave through the [retry publisher](./out-retry.md) of the registration.
+A copy carries a `correlation-id` the requester wrote as a number, a UUID or readable bytes as a string.
+`.out_retry(Publish).transform(Correlate)` keeps its type, on the copy and on the dead letter, for a handler that reads `Ctx<ReplyCorrelation>`.
 
 [Retries and dead letters](../../guides/retries.md) caps the attempts of a refunds service.
 
