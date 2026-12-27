@@ -56,7 +56,7 @@ use crate::error::{AmqpError, box_err};
 use crate::in_process::{self, Bus};
 use crate::publisher::{AmqpPublish, AmqpPublisher};
 use crate::sender_links::{SenderLink, SenderLinks};
-use crate::session::SharedSession;
+use crate::session::{SharedSession, detach_receiver};
 use crate::socket::Socket;
 use crate::subscriber::AmqpSubscriber;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
@@ -173,9 +173,9 @@ impl AmqpCore {
         while detaching.try_join_next().is_some() {}
         detaching.spawn_on(
             async move {
-                match timeout(CLOSE_LIMIT, receiver.detach()).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err((_, err))) => {
+                match timeout(CLOSE_LIMIT, detach_receiver(receiver)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
                         tracing::debug!(error = %err, "amqp reply receiver detach failed");
                     }
                     Err(_) => tracing::debug!("amqp reply receiver detach timed out"),
