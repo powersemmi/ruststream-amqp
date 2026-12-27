@@ -47,7 +47,7 @@ A `Publish` or `PublishNotAccepted` answers `false`, since it comes from a link 
 ## Example
 
 The handler sends each shipment to the warehouse address its order names.
-A shipment the broker refuses drops the order, since sending it again meets the same answer.
+A shipment the broker refuses, or one to an address that does not exist, drops the order, since sending it again meets the same answer.
 Any other failure retries it, five deliveries at most, and then the order goes to `orders.dead`, which the service reads.
 
 <Tabs groupId="api">

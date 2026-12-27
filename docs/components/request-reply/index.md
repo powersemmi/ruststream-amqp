@@ -43,6 +43,7 @@ The other side of the exchange is a [responder](./responders.md).
 </Tabs>
 
 The app mounts the responder and the requesting handler, each with its slot, and asks once at startup.
+The responder's mount caps the [attempts of a failed reply](./responders.md).
 
 <Tabs groupId="api">
 <TabItem value="macros" label="Macros">

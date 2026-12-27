@@ -8,7 +8,9 @@
 //! cargo run --example amqp_request_reply -- run
 //! ```
 
+use std::error::Error;
 use std::io;
+use std::iter;
 use std::time::Duration;
 
 use ruststream::OutgoingMessage;
@@ -41,18 +43,27 @@ async fn greet(
     let name = String::from_utf8_lossy(who.0);
     tracing::info!(%name, %reply_to, "greeting");
     let greeting = Greeting(format!("hello, {name}").into_bytes());
-    if out
+    let sent = out
         .message(&greeting)
         .to(reply_to)
         // The request's correlation, in the type the requester wrote it.
         .correlation_id(correlation)
         .publish()
-        .await
-        .is_err()
-    {
-        return HandlerOutcome::retry();
+        .await;
+    match sent {
+        Ok(()) => HandlerOutcome::ack(),
+        // The requester has gone and its reply address with it: sending again meets the same answer.
+        Err(err) if reply_address_is_gone(&err) => HandlerOutcome::drop(),
+        Err(_) => HandlerOutcome::retry(),
     }
-    HandlerOutcome::ack()
+}
+
+/// Whether the broker has no such address as the reply was sent to.
+fn reply_address_is_gone(err: &(dyn Error + 'static)) -> bool {
+    iter::successors(Some(err), |err| (*err).source()).any(|err| {
+        err.downcast_ref()
+            .is_some_and(AmqpError::is_address_not_found)
+    })
 }
 // --8<-- [end:responder]
 
@@ -99,8 +110,13 @@ fn app() -> impl App {
                 tracing::info!(%greeting, "the greeter is up");
                 Ok(())
             })
+            // A failed reply is retried as a copy of the request, five deliveries at most.
+            // `Correlate` keeps the correlation id in the requester's type on the copy.
             .include(greet)
+            .max_attempts(nonzero!(5u32))
             .out(DefaultSlot, Publish)
+            .out_retry(Publish)
+            .transform(Correlate)
             .include(welcome)
             .out(DefaultSlot, Publish)
         },

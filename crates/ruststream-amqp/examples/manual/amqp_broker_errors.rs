@@ -53,14 +53,17 @@ where
     }
 }
 
-/// Whether the broker settled the message with an outcome other than accepted, so sending it again
-/// meets the same answer. The crate does not reconnect: an order retried on a lost connection stays
-/// unsettled and comes back after a restart. A session the broker ended opens anew on the next
-/// publish, while an address that does not exist fails every attempt, until the cap ends it.
+/// Whether sending the shipment again meets the same answer: the broker settled it with an outcome
+/// other than accepted, or has no such address. Any other failure is retried under the cap of the
+/// mount, so one that does not pass ends on the dead letters. The crate does not reconnect: an order
+/// retried on a lost connection stays unsettled and comes back after a restart. A session the broker
+/// ended opens anew on the next publish.
 fn refused_by_the_broker(err: &(dyn Error + 'static)) -> bool {
     let mut cause = Some(err);
     while let Some(err) = cause {
-        if let Some(AmqpError::PublishNotAccepted { .. }) = err.downcast_ref() {
+        if let Some(amqp) = err.downcast_ref::<AmqpError>()
+            && (matches!(amqp, AmqpError::PublishNotAccepted { .. }) || amqp.is_address_not_found())
+        {
             return true;
         }
         cause = err.source();
@@ -198,10 +201,10 @@ mod tests {
             return Ok(());
         };
         let tb = TestApp::start_live(app(&url)).await?;
-        // The stand's broker creates no `closed.` address, so every attempt to attach to it fails.
+        // The stand's user may not send under `denied.`, so every attempt to attach there is refused.
         let order = Order {
             id: 9,
-            warehouse: "closed.north".to_owned(),
+            warehouse: "denied.north".to_owned(),
         };
         tb.broker::<AmqpBroker>().message(&order).publish().await?;
 
@@ -213,6 +216,31 @@ mod tests {
             .assert_called_once()
             .with(&order)
             .settled(HandlerOutcome::ack());
+        tb.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shipment_to_an_address_that_does_not_exist_drops_the_order()
+    -> Result<(), Box<dyn Error>> {
+        let Some(url) = live::url("AMQP_TEST_URL") else {
+            return Ok(());
+        };
+        let tb = TestApp::start_live(app(&url)).await?;
+        // The stand's broker creates no `closed.` address.
+        let order = Order {
+            id: 10,
+            warehouse: "closed.north".to_owned(),
+        };
+        tb.broker::<AmqpBroker>().message(&order).publish().await?;
+
+        tb.broker::<AmqpBroker>()
+            .subscriber("orders")
+            .assert_called_once()
+            .settled(HandlerOutcome::drop());
+        tb.broker::<AmqpBroker>()
+            .subscriber("orders.dead")
+            .assert_not_called();
         tb.shutdown().await?;
         Ok(())
     }

@@ -41,6 +41,10 @@ import TabItem from '@theme/TabItem';
 答复带着请求的 `correlation-id`，并保持请求方写入时的类型：处理器通过 `Ctx<ReplyCorrelation>` 读取它，用 `.correlation_id(..)` 设置它。请求方只接收 id 相符的答复。
 没有价格的商品得不到答复，请求方的超时结束等待。
 
+请求方离开时，它的回复地址也随之消失。
+如果 Broker 上没有这个地址，`quote` 就丢弃请求，因为再次发送结果相同。
+其他发送失败的答复会重试，最多投递五次；`.out_retry(Publish).transform(Correlate)` 让每次尝试中的关联 id 保持请求方写入时的类型。
+
 应答方读取队列 `prices.quote`。
 定价服务的每个副本都是它的又一个消费者，每个请求只交给其中一个。
 

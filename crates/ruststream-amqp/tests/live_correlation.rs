@@ -41,6 +41,18 @@ fn replies() -> String {
     format!("it.correlation.replies.{}", std::process::id())
 }
 
+fn retried() -> String {
+    format!("it.correlation.retried.{}", std::process::id())
+}
+
+fn retried_replies() -> String {
+    format!("it.correlation.retried.replies.{}", std::process::id())
+}
+
+fn retried_dead() -> String {
+    format!("it.correlation.retried.dead.{}", std::process::id())
+}
+
 #[derive(Deserialized)]
 struct Body_<'a>(&'a [u8]);
 
@@ -213,6 +225,101 @@ async fn a_reply_carries_the_correlation_in_the_type_the_requester_wrote() {
         .close()
         .await
         .expect("the receipt receiver closes");
+    session.end().await.expect("the peer's session ends");
+    peer.close().await.expect("the peer's connection closes");
+    app.shutdown().await.expect("the service shuts down");
+}
+
+/// A responder that answers every attempt and asks for another, so each delivery the runtime
+/// makes of one request shows the correlation it carries.
+#[subscriber(AmqpAddress::queue(retried()))]
+async fn answer_and_retry(
+    body: &Body_<'_>,
+    Ctx(correlation): Ctx<ReplyCorrelation>,
+    Out(out): Out<impl Publisher<Options = AmqpPublishOptions>>,
+) -> HandlerOutcome {
+    let answer = Answer(body.0.to_vec());
+    let sent = out
+        .message(&answer)
+        .to(retried_replies())
+        .correlation_id(correlation)
+        .publish()
+        .await;
+    if sent.is_err() {
+        return HandlerOutcome::drop();
+    }
+    HandlerOutcome::retry()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_copy_and_its_dead_letter_keep_the_type_of_the_correlation_id() {
+    let Some(url) = test_url() else { return };
+    let app = RustStream::new(AppInfo::new("correlation-retry", "0.1.0"))
+        .with_broker(AmqpBroker::new(url.clone()), |b| {
+            b.include(answer_and_retry)
+                .max_attempts(nonzero!(2u32))
+                .dead_letter(retried_dead())
+                .out(DefaultSlot, Publish)
+                .out_retry(Publish)
+                .transform(Correlate)
+        })
+        .start()
+        .await
+        .expect("the service starts");
+
+    let mut peer = Connection::builder()
+        .container_id(format!("correlation-retry-peer-{}", std::process::id()))
+        .open(url.as_str())
+        .await
+        .expect("the peer connects");
+    let mut session = Session::begin(&mut peer)
+        .await
+        .expect("the peer's session begins");
+    let mut to_requests = Sender::attach(&mut session, "peer-retried", retried())
+        .await
+        .expect("the request sender attaches");
+    let mut from_replies = Receiver::attach(&mut session, "peer-replies", retried_replies())
+        .await
+        .expect("the reply receiver attaches");
+    let mut from_dead = Receiver::attach(&mut session, "peer-dead", retried_dead())
+        .await
+        .expect("the dead letter receiver attaches");
+
+    // The request carries no `header` section, so the retry is the runtime's copy.
+    for (payload, id) in [
+        (b"uuid".as_slice(), MessageId::Uuid(Uuid::from(UUID))),
+        (b"ulong".as_slice(), MessageId::Ulong(42)),
+    ] {
+        let properties = Properties {
+            correlation_id: Some(id.clone()),
+            ..Properties::default()
+        };
+        send(&mut to_requests, properties, payload).await;
+        for attempt in ["first delivery", "retry copy"] {
+            let (_, correlation) = next_correlation(&mut from_replies).await;
+            assert_eq!(
+                correlation,
+                Some(id.clone()),
+                "the {attempt} of {payload:?}"
+            );
+        }
+        let (dead, correlation) = next_correlation(&mut from_dead).await;
+        assert_eq!(dead, payload);
+        assert_eq!(correlation, Some(id), "the dead letter of {payload:?}");
+    }
+
+    to_requests
+        .close()
+        .await
+        .expect("the request sender closes");
+    from_replies
+        .close()
+        .await
+        .expect("the reply receiver closes");
+    from_dead
+        .close()
+        .await
+        .expect("the dead letter receiver closes");
     session.end().await.expect("the peer's session ends");
     peer.close().await.expect("the peer's connection closes");
     app.shutdown().await.expect("the service shuts down");
