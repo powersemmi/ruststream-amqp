@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-amqp"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bytes",
  "crossbeam-queue",
@@ -1364,7 +1364,7 @@ dependencies = [
 
 [[package]]
 name = "ruststream-amqp-bench"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fe2o3-amqp",
  "fe2o3-amqp-types",
