@@ -5,6 +5,7 @@
 //! cargo run --example manual_guide_request_reply --features testing -- run
 //! ```
 
+use std::future::ready;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -194,6 +195,21 @@ where
         })
     }
 }
+
+/// Shows the operator the orders that ran out of attempts.
+struct OnDeadLetter;
+
+impl Handle<Order> for OnDeadLetter {
+    fn handle(
+        &self,
+        order: &Order,
+        _outs: &(),
+        _ctx: &mut Context<'_>,
+    ) -> impl Future<Output = Result<(), HandlerOutcome>> {
+        tracing::error!(order.id, order.sku, "order left without a price");
+        ready(Ok(()))
+    }
+}
 // --8<-- [end:requester]
 
 // --8<-- [start:app]
@@ -203,13 +219,17 @@ fn app() -> impl App {
         |b| {
             b.include(subscriber(AmqpAddress::queue("prices.quote"), Quote).build())
                 .out(Answers, Publish)
+                // Ten attempts ride out about five minutes without a pricing service.
                 .include(
                     subscriber(AmqpAddress::queue("orders"), PriceOrder)
                         .reply()
                         .build(),
                 )
+                .max_attempts(nonzero!(10u32))
+                .dead_letter("orders.dead")
                 .out_reply(Publish)
                 .out(Pricing, Publish)
+                .include(subscriber(AmqpAddress::queue("orders.dead"), OnDeadLetter).build())
         },
     )
 }
@@ -256,16 +276,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_item_without_a_price_is_asked_for_again_later() -> Result<(), Box<dyn Error>> {
+    async fn an_item_without_a_price_ends_on_the_dead_letters() -> Result<(), Box<dyn Error>> {
         let tb = TestApp::start(app()).await?;
+        let order = Order {
+            id: 2,
+            sku: "kite".to_owned(),
+        };
 
-        tb.broker::<AmqpBroker>()
-            .message(&Order {
-                id: 2,
-                sku: "kite".to_owned(),
-            })
-            .publish()
-            .await?;
+        tb.broker::<AmqpBroker>().message(&order).publish().await?;
 
         // The pricing service has no price and does not answer, so the request times out.
         tb.broker::<AmqpBroker>()
@@ -276,6 +294,20 @@ mod tests {
             .subscriber("orders")
             .assert_called_once()
             .settled(HandlerOutcome::retry_after(RETRY_DELAY));
+
+        // Nine delays bring the other attempts, and a tenth finds nothing left to retry.
+        for _ in 0..10 {
+            tb.advance(RETRY_DELAY).await?;
+        }
+
+        tb.broker::<AmqpBroker>()
+            .subscriber("orders")
+            .assert_called(10);
+        tb.broker::<AmqpBroker>()
+            .subscriber("orders.dead")
+            .assert_called_once()
+            .with(&order)
+            .settled(HandlerOutcome::ack());
         tb.broker::<AmqpBroker>()
             .published::<Priced>("orders.priced")
             .assert_not_called();

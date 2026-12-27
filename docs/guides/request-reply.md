@@ -71,7 +71,13 @@ The order's reply, `Priced`, goes out once the price is known.
 
 A request nobody answers fails after its timeout, two seconds here, with [`AmqpError::RequestTimeout`](../components/broker/errors.md).
 The reply link is detached either way.
-The order then waits 30 seconds on its queue and asks again.
+[`retry_after`](../components/settlement/retry-after.md) then brings the order back after 30 seconds, and it asks again.
+The delayed copy waits in the memory of the process, so a crash during the pause loses the retry.
+The rejected original stays where the broker puts it, on ActiveMQ Artemis in `DLQ` by default.
+
+An item without a price gets no answer on any attempt, so the mount caps the order at ten attempts.
+That rides out about five minutes without a pricing service.
+After the tenth attempt the order goes to `orders.dead`, where `on_dead_letter` of the same service reads it and logs it.
 
 ## The app
 

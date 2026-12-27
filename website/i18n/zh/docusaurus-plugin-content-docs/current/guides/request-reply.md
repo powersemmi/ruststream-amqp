@@ -72,7 +72,13 @@ ActiveMQ Artemis 用一个临时队列支撑动态链路。
 
 无人应答的请求在超时（这里是两秒）后返回 [`AmqpError::RequestTimeout`](../components/broker/errors.md) 错误。
 无论哪种情况，回复链路都会被分离。
-订单随后在队列中等待 30 秒，再询问一次。
+30 秒后，[`retry_after`](../components/settlement/retry-after.md) 让订单回来，再询问一次。
+延迟副本在进程内存中等待，因此进程若在这段暂停中崩溃，丢失的是这次重试。
+被拒绝的原始消息仍在 Broker 放置它的地方，ActiveMQ Artemis 默认放在 `DLQ`。
+
+没有价格的商品每次尝试都得不到答复，所以挂载点把订单限制为最多十次尝试。
+这足以撑过定价服务约五分钟的中断。
+第十次尝试之后，订单进入 `orders.dead`，由同一服务的 `on_dead_letter` 读取并记录到日志。
 
 ## 应用 {/* #the-app */}
 
