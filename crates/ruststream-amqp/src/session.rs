@@ -7,20 +7,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use fe2o3_amqp::connection::ConnectionHandle;
-use fe2o3_amqp::link::{LinkStateError, ReceiverAttachError, SenderAttachError, SessionStopReason};
+use fe2o3_amqp::link::{
+    DetachError, LinkStateError, ReceiverAttachError, SenderAttachError, SessionStopReason,
+};
 use fe2o3_amqp::session::{Error as SessionError, SessionHandle};
 #[cfg(feature = "transaction")]
 use fe2o3_amqp::transaction::Controller;
 use fe2o3_amqp::{Receiver, Sender, Session};
 #[cfg(feature = "transaction")]
 use fe2o3_amqp_types::definitions::SenderSettleMode;
-use fe2o3_amqp_types::messaging::Source;
+use fe2o3_amqp_types::messaging::{Body, Source};
+use fe2o3_amqp_types::primitives::Value;
 #[cfg(feature = "transaction")]
 use fe2o3_amqp_types::transaction::Coordinator;
+use futures::FutureExt;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::task::unconstrained;
 
 use crate::error::box_err;
+use crate::sender_links::close_sender;
+use crate::subscriber::is_per_message;
 
 /// Resolves, with the reason, once the shared session has ended and the connection with it or
 /// without it.
@@ -68,6 +75,32 @@ enum Request {
     End {
         reply: Reply<(), Box<dyn StdError + Send + Sync>>,
     },
+}
+
+/// How many deliveries are read off a reply link on the way to its detach: more than the client's
+/// credit lets be queued.
+const QUEUED_REPLIES: usize = 256;
+
+/// Detaches a reply link, having first read what is queued on it.
+///
+/// A detach of the broker's is among that, and has to be applied before ours is sent: the client
+/// would otherwise detach under a handle the session may have given to another link (the window
+/// that stays is the one [`close_sender`] names). The client has no way to ask a receiver for the
+/// detach alone, so the deliveries ahead of it are read, accepted and handed to nobody: the
+/// request they answer is over. Dropping the receiver instead ends the session when deliveries are
+/// on their way.
+pub(crate) async fn detach_receiver(mut receiver: Receiver) -> Result<(), DetachError> {
+    for _ in 0..QUEUED_REPLIES {
+        // Unconstrained for the reason `close_sender` gives.
+        let queued = unconstrained(receiver.recv::<Body<Value>>()).now_or_never();
+        match queued {
+            Some(Ok(_)) => {}
+            // The link outlives a reply that cannot be read, so the detach can be behind it.
+            Some(Err(err)) if is_per_message(&err) => {}
+            _ => break,
+        }
+    }
+    receiver.detach().await.map(drop).map_err(|(_, err)| err)
 }
 
 /// The handle of the task that owns the shared publisher session.
@@ -285,7 +318,7 @@ impl Owner {
                 self.after_attach(stopped).await;
                 let attached = attached.map(|sender| (sender, self.watching.add()));
                 if let Err(Ok((sender, _))) = reply.send(attached) {
-                    drop(tokio::spawn(sender.close()));
+                    drop(tokio::spawn(close_sender(sender)));
                 }
             }
             Request::ReplyReceiver { name, reply } => {
@@ -302,7 +335,7 @@ impl Owner {
                 let stopped = matches!(attached, Err(ReceiverAttachError::SessionStopped(_)));
                 self.after_attach(stopped).await;
                 if let Err(Ok(receiver)) = reply.send(attached) {
-                    drop(tokio::spawn(receiver.detach()));
+                    drop(tokio::spawn(detach_receiver(receiver)));
                 }
             }
             #[cfg(feature = "transaction")]
@@ -325,9 +358,9 @@ impl Owner {
                 let stopped = matches!(attached, Err(SenderAttachError::SessionStopped(_)));
                 self.after_attach(stopped).await;
                 let attached = attached.map(|controller| (controller, self.watching.add()));
-                if let Err(Ok((controller, _))) = reply.send(attached) {
-                    drop(tokio::spawn(controller.close()));
-                }
+                // A control link nobody takes is dropped, not closed: the client cannot be asked
+                // whether the broker has detached it, and its destructor looks for that itself.
+                drop(reply.send(attached));
             }
             Request::End { reply } => {
                 self.closing = true;

@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use fe2o3_amqp::Sender;
 use fe2o3_amqp::link::{DetachError, ErrorRecovery, LinkStateError, SendError, SessionStopReason};
-use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
 use tokio::sync::Mutex;
-use tokio::task::JoinSet;
+use tokio::task::{JoinSet, unconstrained};
 
 use crate::error::{AmqpError, box_err};
 use crate::session::{Ended, Watch, reason};
@@ -79,8 +79,9 @@ enum Slot {
 /// One sender link on the shared publisher session, held in a slot the connection can empty.
 ///
 /// Why the slot, and why the connection owns the link at all: the client detaches a link from
-/// its `Drop`, which cannot await, so a dropped link only queues its closing detach. The cache
-/// closes a link it evicts, and shutdown closes every link it still holds before it ends the
+/// its `Drop`, which cannot await, so a dropped link only queues its closing detach. The session
+/// survives that for a sender, but its end was then at times slow on `ActiveMQ` Artemis. So the
+/// cache closes a link it evicts, and shutdown closes every link it still holds before it ends the
 /// session carrying them; both wait for the peer's answer, and that takes the link itself rather
 /// than a handle that may already be gone. Emptying the slot hands the link to `close`, which
 /// awaits that answer, and leaves a publish that raced the teardown with an empty slot to report
@@ -175,7 +176,7 @@ impl SenderLink {
         if self.failed.load(Ordering::Acquire) {
             return Ok(());
         }
-        match sender.close().await {
+        match close_sender(sender).await {
             Ok(())
             | Err(DetachError::SessionStopped(
                 SessionStopReason::RemoteEnded | SessionStopReason::RemoteEndedWithError(_),
@@ -185,6 +186,23 @@ impl SenderLink {
                 source: box_err(e),
             }),
         }
+    }
+}
+
+/// Closes `sender`, unless the broker has detached it already.
+///
+/// The client's `close()` does not look for that: it sends its detach under the old handle, which
+/// the session may have given to another link by then, and the broker closes that one. So the
+/// detach is read first. A window stays: between this read and the close's detach reaching the
+/// session, the session may still free the handle and give it away. Only the client can shut it.
+pub(crate) async fn close_sender(mut sender: Sender) -> Result<(), DetachError> {
+    // One poll, so a live link is not waited on. Unconstrained, because the detach is read from a
+    // tokio channel, and a task out of its cooperative budget is told "not yet" by a full one,
+    // which a shutdown closing a full cache of links can be.
+    match unconstrained(sender.on_detach()).now_or_never() {
+        // The session is gone rather than the link: the close reports that.
+        None | Some(DetachError::SessionStopped(_)) => sender.close().await,
+        Some(_) => Ok(()),
     }
 }
 
@@ -225,8 +243,7 @@ impl SenderLinks {
     /// Keeps `link` for `address` and closes, on `runtime`, the idle links that no longer fit.
     ///
     /// A close runs in a task of its own: a publish must not pay its round trip, and a cancelled
-    /// publish must not cancel it half way, which would leave the peer's detach to a session that
-    /// cannot route it.
+    /// publish must not cancel it half way.
     pub(crate) fn insert(
         &mut self,
         address: &str,

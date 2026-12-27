@@ -204,7 +204,7 @@ struct Pump {
 ///
 /// An oversized delivery is one of them: the client has already rejected it with
 /// `amqp:link:message-size-exceeded` and left the link attached.
-fn is_per_message(err: &RecvError) -> bool {
+pub(crate) fn is_per_message(err: &RecvError) -> bool {
     matches!(
         err,
         RecvError::MessageDecode(_)

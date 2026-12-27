@@ -333,6 +333,9 @@ fn post_failure(error: PostError) -> SendFailure {
 
 /// Declares a broker-side transaction on a control link of its own, which the transaction owns
 /// and closes when it is discharged.
+///
+/// That close, and the one of an undischarged transaction being dropped, are the client's: it does
+/// not look whether the broker has detached the control link, and the crate cannot do it for it.
 async fn declare(core: &AmqpCore) -> Result<Declaration, AmqpError> {
     let (controller, Watch { mut ended, lost }) = core
         .session

@@ -29,11 +29,23 @@ const GARBAGE: [u8; 12] = [0, 0, 0, 12, 2, 0, 0, 0, 0x00, 0x53, 0xff, 0x45];
 type Frame = (Instant, Vec<u8>);
 
 #[derive(Debug, Clone, Copy, Default)]
+enum Rewrite {
+    #[default]
+    Nothing,
+    /// A detach carries an error, as for a queue that was deleted.
+    Detaches,
+    /// A message has a body section the client cannot decode.
+    Bodies,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 struct State {
     /// Raised by a cut: every connection opened before it closes.
     generation: u64,
     /// Frames to the client are held back; the sockets stay open.
     to_client_frozen: bool,
+    /// What is changed in the frames to the client.
+    rewrite: Rewrite,
     /// The performatives the broker sends that are dropped, a bit for each code.
     withheld: u64,
     /// Freeze as soon as the next transfer to the client has been forwarded.
@@ -46,14 +58,22 @@ struct State {
 struct Seen {
     /// The channel and handle of the client's latest sender link.
     sender: Option<(u16, u32)>,
+    /// The same for every sender link it attached.
+    senders: Vec<(u16, u32)>,
+    /// The same for its latest receiver link.
+    receiver: Option<(u16, u32)>,
+    /// Outcomes of the broker's that were withheld.
+    outcomes_withheld: usize,
+    /// Transfers the broker sent to the client.
+    server_transfers: usize,
     /// Detaches the broker sent to the client.
     server_detaches: usize,
     /// Ends the client sent towards the broker.
     client_ends: usize,
     /// Ends the broker sent to the client.
     server_ends: usize,
-    /// The client's answer to a detach this proxy asked for is not the broker's to see.
-    swallow_detach: Option<(u16, u32)>,
+    /// The client's answers to the detaches this proxy asked for are not the broker's to see.
+    swallow_detach: Vec<(u16, u32)>,
     /// The same for an end this proxy asked for, by channel.
     swallow_end: Option<u16>,
     /// The way to the broker of the latest connection.
@@ -65,6 +85,16 @@ struct Seen {
 }
 
 impl Seen {
+    /// Asks the broker, in the client's name, to close the link `handle` of `channel`.
+    fn ask_detach(&mut self, channel: u16, handle: u32) {
+        self.swallow_detach.push((channel, handle));
+        let handle = u8::try_from(handle).expect("a small handle");
+        self.ask_broker(
+            channel,
+            &[0x00, 0x53, DETACH, 0xc0, 0x04, 0x02, 0x52, handle, 0x41],
+        );
+    }
+
     /// Sends the broker a performative in the client's name, on `channel`.
     fn ask_broker(&self, channel: u16, performative: &[u8]) {
         let mut frame = vec![0, 0, 0, 0, 2, 0];
@@ -84,8 +114,8 @@ impl Seen {
 struct Shared {
     state: watch::Sender<State>,
     seen: Mutex<Seen>,
-    /// Woken when a detach of the broker's has been forwarded to the client, and when a frame of
-    /// the client's has been swallowed.
+    /// Woken when a transfer or a detach of the broker's has been forwarded to the client, when an
+    /// outcome has been withheld, and when a frame of the client's has been swallowed.
     moved: Notify,
 }
 
@@ -237,12 +267,23 @@ impl Proxy {
         self.shared.until(|seen| seen.server_ends > 0).await;
     }
 
-    /// Resolves once the client has answered the detach this proxy asked for, so it has read it.
+    /// Resolves once the client has answered the detaches this proxy asked for, so it has read
+    /// them.
     pub(crate) async fn client_answered_the_detach(&self) {
         // The count too: the client can answer before the writer has counted what it forwarded.
         self.shared
-            .until(|seen| seen.server_detaches > 0 && seen.swallow_detach.is_none())
+            .until(|seen| seen.server_detaches > 0 && seen.swallow_detach.is_empty())
             .await;
+    }
+
+    /// Resolves once an outcome of the broker's has been withheld.
+    pub(crate) async fn broker_outcome_withheld(&self) {
+        self.shared.until(|seen| seen.outcomes_withheld > 0).await;
+    }
+
+    /// Resolves once a transfer of the broker's has been forwarded to the client.
+    pub(crate) async fn broker_transferred(&self) {
+        self.shared.until(|seen| seen.server_transfers > 0).await;
     }
 
     /// Resolves once the client has sent an end of a session.
@@ -260,18 +301,42 @@ impl Proxy {
         self.shared.seen().server_ends
     }
 
+    /// From here on the broker's detaches say that the resource was deleted.
+    pub(crate) fn report_detaches_as_deletions(&self) {
+        self.shared
+            .state
+            .send_modify(|state| state.rewrite = Rewrite::Detaches);
+    }
+
+    /// From here on the client cannot decode the body of a message the broker sends.
+    pub(crate) fn spoil_bodies(&self) {
+        self.shared
+            .state
+            .send_modify(|state| state.rewrite = Rewrite::Bodies);
+    }
+
     /// Makes the broker detach the client's latest sender link: the proxy asks for the detach in
     /// the client's name, so the broker really closes the link, and the client receives the
     /// broker's detach for a link it never asked to close.
     pub(crate) fn detach_sender_from_the_broker_side(&self) {
         let mut seen = self.shared.seen();
         let (channel, handle) = seen.sender.expect("the client attached a sender");
-        let handle = u8::try_from(handle).expect("a small handle");
-        seen.swallow_detach = Some((channel, u32::from(handle)));
-        seen.ask_broker(
-            channel,
-            &[0x00, 0x53, DETACH, 0xc0, 0x04, 0x02, 0x52, handle, 0x41],
-        );
+        seen.ask_detach(channel, handle);
+    }
+
+    /// The same for every sender link the client attached.
+    pub(crate) fn detach_every_sender_from_the_broker_side(&self) {
+        let mut seen = self.shared.seen();
+        for (channel, handle) in seen.senders.clone() {
+            seen.ask_detach(channel, handle);
+        }
+    }
+
+    /// The same for the client's latest receiver link.
+    pub(crate) fn detach_receiver_from_the_broker_side(&self) {
+        let mut seen = self.shared.seen();
+        let (channel, handle) = seen.receiver.expect("the client attached a receiver");
+        seen.ask_detach(channel, handle);
     }
 
     /// The same for the session of that link: the broker ends it, and the connection stays up.
@@ -361,15 +426,22 @@ async fn read(
 /// Notes what the client sends; `true` for a frame the broker is not to see.
 fn inspect(seen: &mut Seen, frame: &[u8]) -> bool {
     match performative(frame) {
-        Some((channel, ATTACH, fields)) => {
-            if let Some((handle, false)) = attach(fields) {
+        Some((channel, ATTACH, fields)) => match attach(fields) {
+            Some((handle, false)) => {
                 seen.sender = Some((channel, handle));
+                seen.senders.push((channel, handle));
             }
-        }
+            Some((handle, true)) => seen.receiver = Some((channel, handle)),
+            None => {}
+        },
         Some((channel, DETACH, fields)) => {
             let detached = first_uint(fields).map(|handle| (channel, handle));
-            if detached.is_some() && detached == seen.swallow_detach {
-                seen.swallow_detach = None;
+            if let Some(at) = seen
+                .swallow_detach
+                .iter()
+                .position(|asked| Some(*asked) == detached)
+            {
+                seen.swallow_detach.swap_remove(at);
                 return true;
             }
         }
@@ -410,9 +482,19 @@ async fn write(
             }
             let code = performative(&frame).map(|(_, code, _)| code);
             if code.is_some_and(|code| code < 64 && now.withheld & (1 << code) != 0) {
+                if code == Some(DISPOSITION) {
+                    shared.seen().outcomes_withheld += 1;
+                    shared.moved.notify_waiters();
+                }
                 continue;
             }
         }
+        let rewrite = state.borrow().rewrite;
+        let frame = match rewrite {
+            Rewrite::Detaches if towards_client => deleted(frame),
+            Rewrite::Bodies if towards_client => spoiled(frame),
+            _ => frame,
+        };
         if to.write_all(&frame).await.is_err() {
             if towards_client {
                 shared.seen().clients_gone += 1;
@@ -421,12 +503,16 @@ async fn write(
         }
         if towards_client {
             match performative(&frame) {
-                Some((_, TRANSFER, _)) => shared.state.send_if_modified(|state| {
-                    let freeze = state.freeze_after_transfer;
-                    state.freeze_after_transfer = false;
-                    state.to_client_frozen |= freeze;
-                    freeze
-                }),
+                Some((_, TRANSFER, _)) => {
+                    shared.seen().server_transfers += 1;
+                    shared.moved.notify_waiters();
+                    shared.state.send_if_modified(|state| {
+                        let freeze = state.freeze_after_transfer;
+                        state.freeze_after_transfer = false;
+                        state.to_client_frozen |= freeze;
+                        freeze
+                    })
+                }
                 Some((_, DETACH, _)) => {
                     shared.seen().server_detaches += 1;
                     shared.moved.notify_waiters();
@@ -441,6 +527,41 @@ async fn write(
             };
         }
     }
+}
+
+/// A detach, rewritten to carry `amqp:resource-deleted`; any other frame as it is.
+fn deleted(frame: Vec<u8>) -> Vec<u8> {
+    const CONDITION: &[u8] = b"amqp:resource-deleted";
+    let Some((channel, DETACH, fields)) = performative(&frame) else {
+        return frame;
+    };
+    let handle = first_uint(fields).and_then(|handle| u8::try_from(handle).ok());
+    let handle = handle.expect("a detach names a small handle");
+    let condition = u8::try_from(CONDITION.len()).expect("a short symbol");
+    // An error is a described list of one symbol.
+    let mut error = vec![0x00, 0x53, 0x1d, 0xc0, condition + 3, 0x01, 0xa3, condition];
+    error.extend(CONDITION);
+    let size = u8::try_from(error.len() + 4).expect("a short list");
+    let mut body = vec![0x00, 0x53, DETACH, 0xc0, size, 0x03, 0x52, handle, 0x41];
+    body.extend(error);
+    let size = u32::try_from(body.len() + 8).expect("a short frame");
+    let mut rewritten = size.to_be_bytes().to_vec();
+    rewritten.extend([2, 0]);
+    rewritten.extend(channel.to_be_bytes());
+    rewritten.extend(body);
+    rewritten
+}
+
+/// Gives the data section of a transfer a descriptor AMQP does not define; any other frame stays
+/// as it is.
+fn spoiled(mut frame: Vec<u8>) -> Vec<u8> {
+    const DATA: [u8; 3] = [0x00, 0x53, 0x75];
+    if !matches!(performative(&frame), Some((_, TRANSFER, _))) {
+        return frame;
+    }
+    let data = frame.windows(DATA.len()).rposition(|bytes| bytes == DATA);
+    frame[data.expect("the message has a data section") + 2] = 0x7f;
+    frame
 }
 
 /// The channel, the descriptor code and the list's fields of an AMQP frame.
