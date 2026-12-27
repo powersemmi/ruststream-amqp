@@ -38,6 +38,12 @@ A publish refused before the message leaves hands the message back with the erro
 Once the client sends the message it owns it, so a `Publish` or `PublishNotAccepted` refusal carries none.
 The enum is `#[non_exhaustive]`, so a `match` on it ends with a wildcard arm.
 
+A handler decides between dropping and retrying a failed publish.
+[`is_address_not_found`](api:ruststream_amqp::AmqpError::is_address_not_found) answers `true` where the broker refused the link because it has no such address: an address ActiveMQ Artemis does not create on demand, a queue or an exchange RabbitMQ 4.2 or later does not have.
+Sending there again fails the same way while the address is missing.
+RabbitMQ 4.0 and 4.1 end the session instead of refusing the link, and the method answers `false`.
+A `Publish` or `PublishNotAccepted` answers `false`, since it comes from a link attached earlier; after a `Publish`, the next one attaches anew and answers for the address as it is.
+
 ## Example
 
 The handler sends each shipment to the warehouse address its order names.

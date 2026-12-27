@@ -2,6 +2,9 @@
 
 use std::error::Error as StdError;
 
+use fe2o3_amqp::link::{ReceiverAttachError, SenderAttachError};
+use fe2o3_amqp_types::definitions::{AmqpError as Condition, ErrorCondition};
+
 /// Errors returned by the AMQP 1.0 broker.
 ///
 /// One enum for the whole crate, variants by source, per the `RustStream` broker conventions. The
@@ -18,6 +21,7 @@ pub enum AmqpError {
     Session(#[source] Box<dyn StdError + Send + Sync>),
 
     /// Attaching a link (sender or receiver) failed.
+    /// [`is_address_not_found`](Self::is_address_not_found) tells a missing address from the rest.
     #[error("amqp link attach error for '{address}': {source}")]
     Attach {
         /// The address the link was attached to.
@@ -112,10 +116,213 @@ pub enum AmqpError {
     Transaction(String),
 }
 
+impl AmqpError {
+    /// Whether the broker refused a link because it has no such address: the `amqp:not-found`
+    /// condition on an [`Attach`](Self::Attach), of a sender or of a subscription.
+    ///
+    /// Sending to that address again fails the same way for as long as the address is missing, so
+    /// a handler drops a reply or a forward that answers `true` instead of retrying it.
+    ///
+    /// `ActiveMQ` Artemis answers so for an address it does not create on demand, and `RabbitMQ`
+    /// from 4.2 on for a queue or an exchange that does not exist. `RabbitMQ` 4.0 and 4.1 end the
+    /// session instead of refusing the link, and the method answers `false`.
+    ///
+    /// Every other variant answers `false`: the method repeats only what the broker said when it
+    /// refused the link, so `false` does not mean that the address exists. A
+    /// [`Publish`](Self::Publish) reports what happened to a link attached earlier, which may no
+    /// longer hold: the next publish attaches anew and answers for the address as it is. A
+    /// [`PublishNotAccepted`](Self::PublishNotAccepted) and a refused commit carry no condition
+    /// this method reads: Artemis, for one, rejects a send over a link whose address was deleted
+    /// under it with a condition that names no reason.
+    ///
+    /// # Examples
+    ///
+    /// A responder drops a request whose requester is gone:
+    ///
+    /// ```
+    /// use std::error::Error;
+    ///
+    /// use ruststream_amqp::prelude::*;
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Question {
+    ///     text: String,
+    /// }
+    ///
+    /// #[derive(Serialize, Outgoing)]
+    /// struct Answer {
+    ///     text: String,
+    /// }
+    ///
+    /// #[subscriber(AmqpAddress::queue("questions"))]
+    /// async fn respond(
+    ///     question: &Question,
+    ///     ctx: &mut Context<'_, AmqpContext>,
+    ///     Ctx(correlation): Ctx<ReplyCorrelation>,
+    ///     Out(replies): Out<impl Publisher<Options = AmqpPublishOptions>>,
+    /// ) -> HandlerOutcome {
+    ///     let Some(reply_to) = ctx.headers().reply_to().map(str::to_owned) else {
+    ///         return HandlerOutcome::drop();
+    ///     };
+    ///     let answer = Answer {
+    ///         text: question.text.to_uppercase(),
+    ///     };
+    ///     let sent = replies
+    ///         .message(&answer)
+    ///         .to(reply_to.as_str())
+    ///         .correlation_id(correlation)
+    ///         .publish()
+    ///         .await;
+    ///     match sent {
+    ///         Ok(()) => HandlerOutcome::ack(),
+    ///         Err(err) if requester_is_gone(&err) => HandlerOutcome::drop(),
+    ///         Err(_) => HandlerOutcome::retry(),
+    ///     }
+    /// }
+    ///
+    /// /// Whether the publish failed on an address the broker does not have.
+    /// fn requester_is_gone(err: &(dyn Error + 'static)) -> bool {
+    ///     let mut cause = Some(err);
+    ///     while let Some(err) = cause {
+    ///         if let Some(amqp) = err.downcast_ref::<AmqpError>() {
+    ///             return amqp.is_address_not_found();
+    ///         }
+    ///         cause = err.source();
+    ///     }
+    ///     false
+    /// }
+    ///
+    /// #[ruststream::app]
+    /// fn service() -> impl App<State = ()> {
+    ///     RustStream::new(AppInfo::new("responder", "0.1.0")).with_broker(
+    ///         AmqpBroker::new("amqp://localhost:5672"),
+    ///         |b| {
+    ///             b.include(respond)
+    ///                 .max_attempts(nonzero!(5u32))
+    ///                 .out(DefaultSlot, Publish)
+    ///                 .out_retry(Publish)
+    ///                 .transform(Correlate)
+    ///         },
+    ///     )
+    /// }
+    /// ```
+    #[must_use]
+    pub fn is_address_not_found(&self) -> bool {
+        let Self::Attach { source, .. } = self else {
+            return false;
+        };
+        let ((Some(SenderAttachError::RemoteClosedWithError(refusal)), _)
+        | (_, Some(ReceiverAttachError::RemoteClosedWithError(refusal)))) =
+            (source.downcast_ref(), source.downcast_ref())
+        else {
+            return false;
+        };
+        matches!(
+            refusal.condition,
+            ErrorCondition::AmqpError(Condition::NotFound)
+        )
+    }
+}
+
 /// Boxes a client error into the crate's `Box<dyn StdError>` source form.
 pub(crate) fn box_err<E>(err: E) -> Box<dyn StdError + Send + Sync>
 where
     E: StdError + Send + Sync + 'static,
 {
     Box::new(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use fe2o3_amqp::link::{LinkStateError, SessionStopReason};
+    use fe2o3_amqp_types::definitions::Error as Refusal;
+
+    use super::*;
+
+    fn attach(source: impl StdError + Send + Sync + 'static) -> AmqpError {
+        AmqpError::Attach {
+            address: "orders".to_owned(),
+            source: box_err(source),
+        }
+    }
+
+    fn refusal(condition: Condition) -> Refusal {
+        Refusal::new(condition, None, None)
+    }
+
+    #[test]
+    fn a_refused_sender_link_to_a_missing_address_is_not_found() {
+        let error = attach(SenderAttachError::RemoteClosedWithError(refusal(
+            Condition::NotFound,
+        )));
+        assert!(error.is_address_not_found(), "{error}");
+    }
+
+    #[test]
+    fn a_refused_receiver_link_to_a_missing_address_is_not_found() {
+        let error = attach(ReceiverAttachError::RemoteClosedWithError(refusal(
+            Condition::NotFound,
+        )));
+        assert!(error.is_address_not_found(), "{error}");
+    }
+
+    #[test]
+    fn a_link_refused_for_another_reason_is_not_not_found() {
+        for condition in [
+            Condition::UnauthorizedAccess,
+            Condition::ResourceDeleted,
+            Condition::InternalError,
+            Condition::ResourceLimitExceeded,
+        ] {
+            let sender = attach(SenderAttachError::RemoteClosedWithError(refusal(
+                condition.clone(),
+            )));
+            assert!(!sender.is_address_not_found(), "{sender}");
+            let receiver = attach(ReceiverAttachError::RemoteClosedWithError(refusal(
+                condition,
+            )));
+            assert!(!receiver.is_address_not_found(), "{receiver}");
+        }
+    }
+
+    #[test]
+    fn an_attach_the_peer_did_not_answer_is_not_not_found() {
+        let stopped = attach(SenderAttachError::SessionStopped(
+            SessionStopReason::RemoteEnded,
+        ));
+        assert!(!stopped.is_address_not_found(), "{stopped}");
+        let unnamed = AmqpError::Attach {
+            address: "(dynamic)".to_owned(),
+            source: Box::from("the broker did not assign a dynamic reply address"),
+        };
+        assert!(!unnamed.is_address_not_found(), "{unnamed}");
+    }
+
+    /// A send over a link attached earlier reports what the peer did to that link, which may no
+    /// longer hold for the address.
+    #[test]
+    fn a_send_over_a_link_the_peer_detached_is_not_not_found() {
+        for condition in [Condition::NotFound, Condition::ResourceDeleted] {
+            let error = AmqpError::Publish {
+                address: "orders".to_owned(),
+                source: box_err(LinkStateError::RemoteClosedWithError(refusal(condition))),
+            };
+            assert!(!error.is_address_not_found(), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_error_that_names_no_link_is_not_not_found() {
+        for error in [
+            AmqpError::PublishNotAccepted {
+                address: "orders".to_owned(),
+                outcome: "Rejected".to_owned(),
+            },
+            AmqpError::NotConnected,
+            AmqpError::RequestTimeout,
+        ] {
+            assert!(!error.is_address_not_found(), "{error}");
+        }
+    }
 }
