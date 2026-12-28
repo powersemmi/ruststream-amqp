@@ -1,6 +1,7 @@
 //! The session the publishers share, owned by one task, which attaches links on it for them,
 //! tells what waits for an outcome when the session has ended, and begins another at the next
-//! attach while the connection lives.
+//! attach while the connection lives. Once the connection is gone, every attach is answered with
+//! that.
 
 use std::error::Error as StdError;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use fe2o3_amqp::connection::ConnectionHandle;
 use fe2o3_amqp::link::{
     DetachError, LinkStateError, ReceiverAttachError, SenderAttachError, SessionStopReason,
 };
-use fe2o3_amqp::session::{Error as SessionError, SessionHandle};
+use fe2o3_amqp::session::{BeginError, Error as SessionError, SessionHandle};
 #[cfg(feature = "transaction")]
 use fe2o3_amqp::transaction::Controller;
 use fe2o3_amqp::{Receiver, Sender, Session};
@@ -75,6 +76,36 @@ enum Request {
     End {
         reply: Reply<(), Box<dyn StdError + Send + Sync>>,
     },
+}
+
+impl Request {
+    /// Whether this is an attach whose caller has gone, which is then not begun.
+    fn is_abandoned(&self) -> bool {
+        match self {
+            Self::Sender { reply, .. } => reply.is_closed(),
+            Self::ReplyReceiver { reply, .. } => reply.is_closed(),
+            #[cfg(feature = "transaction")]
+            Self::Controller { reply, .. } => reply.is_closed(),
+            Self::End { .. } => false,
+        }
+    }
+
+    /// Answers an attach with why no session can serve it.
+    fn refuse(self, why: SessionStopReason) {
+        match self {
+            Self::Sender { reply, .. } => {
+                drop(reply.send(Err(SenderAttachError::SessionStopped(why))));
+            }
+            Self::ReplyReceiver { reply, .. } => {
+                drop(reply.send(Err(ReceiverAttachError::SessionStopped(why))));
+            }
+            #[cfg(feature = "transaction")]
+            Self::Controller { reply, .. } => {
+                drop(reply.send(Err(SenderAttachError::SessionStopped(why))));
+            }
+            Self::End { .. } => {}
+        }
+    }
 }
 
 /// How many deliveries are read off a reply link on the way to its detach: more than the client's
@@ -284,8 +315,16 @@ impl Owner {
                 self.session = session;
                 self.watching = Watching::default();
             }
-            // The attach that follows reports the old session's end.
-            Err(err) => tracing::warn!(error = %err, "amqp publishers' session was not reopened"),
+            Err(err) => {
+                tracing::warn!(error = %err, "amqp publishers' session was not reopened");
+                // Nothing reconnects, so this is final: recorded, no session is asked for again.
+                // Any other failure leaves the old session's end to be reported by the attach that
+                // follows, and the next one asks anew.
+                if let BeginError::ConnectionStopped(reason) = err {
+                    self.watching
+                        .tell(SessionStopReason::ConnectionStopped(reason));
+                }
+            }
         }
     }
 
@@ -303,16 +342,24 @@ impl Owner {
         // the peer's answer to one that was given up finds nobody, which ends the whole session.
         // So a request whose caller has gone is not begun, and a link nobody takes in the end is
         // detached on the side.
+        if request.is_abandoned() {
+            return;
+        }
+        if !matches!(request, Request::End { .. }) {
+            self.renew().await;
+            // The client is not asked for a link on a connection that is gone: its answer would
+            // name the end of the session, when that came first.
+            if let Some(why @ SessionStopReason::ConnectionStopped(_)) = &self.watching.ended {
+                request.refuse(why.clone());
+                return;
+            }
+        }
         match request {
             Request::Sender {
                 name,
                 address,
                 reply,
             } => {
-                if reply.is_closed() {
-                    return;
-                }
-                self.renew().await;
                 let attached = Sender::attach(&mut self.session, name, address).await;
                 let stopped = matches!(attached, Err(SenderAttachError::SessionStopped(_)));
                 self.after_attach(stopped).await;
@@ -322,10 +369,6 @@ impl Owner {
                 }
             }
             Request::ReplyReceiver { name, reply } => {
-                if reply.is_closed() {
-                    return;
-                }
-                self.renew().await;
                 let attached = Receiver::builder()
                     .name(name)
                     .source(Source::builder().dynamic(true).build())
@@ -340,10 +383,6 @@ impl Owner {
             }
             #[cfg(feature = "transaction")]
             Request::Controller { name, reply } => {
-                if reply.is_closed() {
-                    return;
-                }
-                self.renew().await;
                 // The control link is attached with snd-settle-mode Mixed rather than through
                 // `OwnedTransaction::declare`, which hardcodes Unsettled: the client requires the
                 // broker to echo the mode verbatim, and ActiveMQ Artemis answers Mixed. Declare

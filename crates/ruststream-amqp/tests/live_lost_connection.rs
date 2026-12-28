@@ -2,6 +2,7 @@
 //! gated behind `AMQP_TEST_URL`. The connection under test runs through [`Proxy`]; everything else
 //! talks to the broker directly.
 
+use std::error::Error as _;
 use std::pin::pin;
 use std::time::Duration;
 
@@ -428,6 +429,53 @@ async fn a_request_after_the_broker_ended_the_session_is_answered() {
 async fn give_up_the_connection(proxy: &Proxy) {
     proxy.repeat_the_session_end();
     answer(proxy.client_gone()).await;
+}
+
+/// Holds the source of `failed` to naming the loss of the connection.
+fn assert_names_the_connection(failed: &AmqpError) {
+    let mut sources = std::iter::successors(failed.source(), |&source| source.source());
+    assert!(
+        sources.any(|source| format!("{source:?}").contains("ConnectionStopped")),
+        "{failed:?}"
+    );
+}
+
+/// The session ends first and the connection after it: every later publish and request names the
+/// connection, not the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_publish_after_a_session_and_then_the_connection_names_the_connection() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let (target, other) = (address("gone"), address("gone.other"));
+    let watcher = connect(&url, "gonew").await;
+    let mut arrived = watch(&watcher, &target).await;
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "gone").await;
+    let publisher = connected.publisher();
+    publish(&publisher, &target, b"warm up")
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived).await, b"warm up");
+
+    end_the_session_under_a_publish(&proxy, &publisher, &target, &mut arrived).await;
+    give_up_the_connection(&proxy).await;
+
+    for _ in 0..2 {
+        for to in [&target, &other] {
+            let failed = answer(publish(&publisher, to, b"later"))
+                .await
+                .expect_err("a later publish fails");
+            assert_names_the_connection(&failed);
+        }
+        let failed =
+            answer(publisher.request(OutgoingMessage::new(&target, b"ping".as_slice()), HELD))
+                .await
+                .expect_err("a later request fails");
+        assert_names_the_connection(&failed);
+    }
+    // The connection is gone, so what closing it answers is not the point; returning is.
+    let _ = answer(connected.shutdown()).await;
 }
 
 #[derive(Debug, Serialize, Deserialize, ruststream_amqp::prelude::Outgoing)]
@@ -1124,6 +1172,34 @@ mod transactions {
         publisher.begin_transaction().await.expect("begins");
         let result = cut_while_waiting(&proxy, async move { publisher.abort().await }).await;
         assert_transaction_ended(result);
+    }
+
+    /// The session ends first and the connection after it: a transaction begun later, of either
+    /// kind, names the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_begin_after_a_session_and_then_the_connection_names_the_connection() {
+        let Some(url) = live::url("AMQP_TEST_URL") else {
+            return;
+        };
+        let to = address("txn.gone");
+        let watcher = connect(&url, "txngonew").await;
+        let mut arrived = watch(&watcher, &to).await;
+        let (proxy, connected, publisher) = transactional(&url, "txngone", &to).await;
+        assert_eq!(take(&mut arrived).await, b"warm up");
+        let plain = connected.publisher();
+        publish(&plain, &to, b"warm up")
+            .await
+            .expect("publish succeeds");
+        assert_eq!(take(&mut arrived).await, b"warm up");
+
+        end_the_session_under_a_publish(&proxy, &plain, &to, &mut arrived).await;
+        give_up_the_connection(&proxy).await;
+
+        for _ in 0..2 {
+            assert_transaction_ended(answer(Box::pin(publisher.begin_transaction())).await);
+            assert_transaction_ended(answer(Box::pin(publisher.transaction())).await.map(drop));
+        }
+        let _ = answer(connected.shutdown()).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
