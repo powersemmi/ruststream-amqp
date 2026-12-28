@@ -47,9 +47,10 @@ subscription ends.
 
 The handler's reply is encoded into a buffer the dispatch loop reuses. The
 [`AmqpPublisher`](../components/publishing/index.md) takes that buffer as the message's `data`
-section, without a copy. It sends the message unsettled on the address's sender link and holds the
-link until the broker's disposition arrives. So the publishes to one address from one connection go
-out one at a time, each one round trip. A disposition other than `accepted` is an
+section, without a copy. It sends the message unsettled on the address's sender link, holds the
+link for the send alone, and then waits for the broker's disposition. So the publishes to one
+address from one connection overlap and go out in the order they were started, and each waits one
+round trip for its own disposition. A disposition other than `accepted` is an
 [error](../components/broker/errors.md). A reply that fails to publish acks the delivery and reaches
 the handler's `.error` continuation with the broker's error.
 
