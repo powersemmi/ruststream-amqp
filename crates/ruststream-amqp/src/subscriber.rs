@@ -66,17 +66,25 @@ impl AmqpSubscriber {
     ) -> Result<Self, AmqpError> {
         let at_most_once = is_at_most_once(address.settle_value());
         let credit = address.credit_value();
-        let receiver = FeReceiver::builder()
+        let attached = FeReceiver::builder()
             .name(core.link_name("receiver"))
             .source(source_for(&address))
             .auto_accept(at_most_once)
             .credit_mode(CreditMode::Auto(credit))
             .attach(&mut session)
-            .await
-            .map_err(|e| AmqpError::Attach {
-                address: address.address().to_owned(),
-                source: box_err(e),
-            })?;
+            .await;
+        let receiver = match attached {
+            Ok(receiver) => receiver,
+            Err(err) => {
+                let refused = AmqpError::Attach {
+                    address: address.address().to_owned(),
+                    source: box_err(err),
+                };
+                // The guard says the session has ended, so it is held until it has.
+                close(None, &mut session, false, address.address()).await;
+                return Err(refused);
+            }
+        };
 
         // The delivery channel bounds in-flight conversions at the link credit, so the pump
         // never buffers beyond what the broker was allowed to send. The credit is non-zero by
@@ -316,16 +324,24 @@ async fn pump(mut p: Pump) {
         }
     }
 
-    close(p.receiver, &mut p.session, fatal, &p.address).await;
+    close(Some(p.receiver), &mut p.session, fatal, &p.address).await;
     // Only now may the connection close.
     drop(p.guard);
 }
 
-/// Detaches the receiver, unless its link has failed already, and ends the subscription's
-/// session, waiting for the peer no longer than [`CLOSE_LIMIT`].
-async fn close(receiver: FeReceiver, session: &mut SessionHandle<()>, failed: bool, address: &str) {
+/// Detaches the receiver, if one attached and its link has not failed already, and ends the
+/// subscription's session, waiting for the peer no longer than [`CLOSE_LIMIT`].
+async fn close(
+    receiver: Option<FeReceiver>,
+    session: &mut SessionHandle<()>,
+    failed: bool,
+    address: &str,
+) {
     let closing = async {
-        if !failed && let Err((_, err)) = receiver.detach().await {
+        if !failed
+            && let Some(receiver) = receiver
+            && let Err((_, err)) = receiver.detach().await
+        {
             tracing::debug!(%address, error = %err, "amqp receiver detach failed");
         }
         if let Err(err) = session.end().await {

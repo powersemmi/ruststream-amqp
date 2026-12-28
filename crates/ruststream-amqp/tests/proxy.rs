@@ -56,8 +56,9 @@ struct State {
     withhold_after_transfer: bool,
     /// How long every frame is on its way, in each direction.
     delay: Duration,
-    /// Keep the next outcome of the broker's back until it is released.
-    hold_outcome: bool,
+    /// The performatives of which the broker's next one is kept back until released, a bit for
+    /// each code.
+    hold: u64,
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +79,8 @@ struct Seen {
     client_transfers: usize,
     /// The outcome kept back.
     held_outcome: Option<Vec<u8>>,
+    /// The end of a session kept back.
+    held_end: Option<Vec<u8>>,
     /// Detaches the broker sent to the client.
     server_detaches: usize,
     /// Ends the client sent towards the broker.
@@ -99,6 +102,24 @@ struct Seen {
 }
 
 impl Seen {
+    /// Where the broker's performative `code` is kept while it is held back.
+    fn held(&mut self, code: u8) -> &mut Option<Vec<u8>> {
+        if code == END {
+            &mut self.held_end
+        } else {
+            &mut self.held_outcome
+        }
+    }
+
+    /// Sends the client a frame of the broker's.
+    fn forward(&self, frame: Vec<u8>) {
+        self.to_client
+            .as_ref()
+            .expect("a connection is open")
+            .send((Instant::now(), frame))
+            .expect("the connection is open");
+    }
+
     /// Asks the broker, in the client's name, to close the link `handle` of `channel`.
     fn ask_detach(&mut self, channel: u16, handle: u32, closed: bool) {
         self.swallow_detach.push((channel, handle));
@@ -323,7 +344,7 @@ impl Proxy {
     pub(crate) fn hold_next_outcome(&self) {
         self.shared
             .state
-            .send_modify(|state| state.hold_outcome = true);
+            .send_modify(|state| state.hold |= 1 << DISPOSITION);
     }
 
     /// Resolves once an outcome is held.
@@ -340,11 +361,26 @@ impl Proxy {
             let state = frame.windows(ACCEPTED.len()).rposition(|b| b == ACCEPTED);
             frame[state.expect("the outcome is accepted") + 2] = 0x26;
         }
-        seen.to_client
-            .as_ref()
-            .expect("a connection is open")
-            .send((Instant::now(), frame))
-            .expect("the connection is open");
+        seen.forward(frame);
+    }
+
+    /// Keeps the broker's next end of a session back, until [`Proxy::release_end`].
+    pub(crate) fn hold_next_end(&self) {
+        self.shared
+            .state
+            .send_modify(|state| state.hold |= 1 << END);
+    }
+
+    /// Resolves once an end of a session is held.
+    pub(crate) async fn end_held(&self) {
+        self.shared.until(|seen| seen.held_end.is_some()).await;
+    }
+
+    /// Sends the client the end held.
+    pub(crate) fn release_end(&self) {
+        let mut seen = self.shared.seen();
+        let frame = seen.held_end.take().expect("an end is held");
+        seen.forward(frame);
     }
 
     /// Resolves once a transfer of the broker's has been forwarded to the client.
@@ -593,9 +629,12 @@ async fn write(
                 break;
             }
             let code = performative(&frame).map(|(_, code, _)| code);
-            if code == Some(DISPOSITION) && now.hold_outcome {
-                shared.state.send_modify(|state| state.hold_outcome = false);
-                shared.seen().held_outcome = Some(frame);
+            if let Some(code) = code
+                && code < 64
+                && now.hold & (1 << code) != 0
+            {
+                shared.state.send_modify(|state| state.hold &= !(1 << code));
+                *shared.seen().held(code) = Some(frame);
                 shared.moved.notify_waiters();
                 continue;
             }
