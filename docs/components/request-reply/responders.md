@@ -11,7 +11,7 @@ import TabItem from '@theme/TabItem';
 
 A responder reads the private reply address from `reply-to` and answers there through an injected slot, with the request's correlation in its own AMQP type.
 
-The reply address is new for every request, so neither the reply type nor the mount site can name it.
+Only the request says where its answer goes, so neither the reply type nor the mount site can name it.
 The handler reads it with `ctx.headers().reply_to()` and publishes with `.to(reply_to)` at the call site.
 That call site exists only for a reply type whose `Outgoing` derive names no destination.
 The slot is bound as `Out<impl Publisher<Options = AmqpPublishOptions>>` and mounted with `.out(DefaultSlot, Publish)`.

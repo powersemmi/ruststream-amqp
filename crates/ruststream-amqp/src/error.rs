@@ -79,10 +79,11 @@ pub enum AmqpError {
         reason: &'static str,
     },
 
-    /// The transport failed while receiving a message.
+    /// The transport failed while receiving a message: on a subscription, or on the reply link of a
+    /// request that waits for its answer.
     #[error("amqp receive error on '{address}': {source}")]
     Receive {
-        /// The source address of the subscription.
+        /// The source address of the subscription, or `(dynamic)` for a reply link.
         address: String,
         /// The client's receive failure.
         #[source]

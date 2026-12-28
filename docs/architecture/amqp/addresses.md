@@ -59,9 +59,10 @@ names a queue by its name and a topic subscription `events/subscriptions/billing
 
 A receiver may ask for a dynamic source instead of naming one. The broker then creates a node,
 Artemis a temporary queue, and returns its address in its answer to the attach.
-[`request`](../../components/request-reply/index.md) attaches one such receiver for every request,
-sends the address in `reply-to`, and detaches the receiver when the reply has arrived or the timeout
-has passed.
+All requests of a connection share one such receiver
+([request-reply](../../components/request-reply/index.md)). Each request sends its address in
+`reply-to`, the answers are told apart by `correlation-id`, and the receiver stays attached until
+shutdown.
 
 The terminus fields are the specification's
 ([messaging, section 3.5](http://docs.oasis-open.org/amqp/core/v1.0/os/amqp-core-messaging-v1.0-os.html)),

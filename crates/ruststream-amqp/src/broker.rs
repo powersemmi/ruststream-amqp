@@ -14,16 +14,17 @@
 
 #[cfg(feature = "testing")]
 use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
 #[cfg(feature = "testing")]
 use std::future::{Future, ready};
+use std::hash::{BuildHasher, Hasher};
 use std::mem;
 use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
-use fe2o3_amqp::Receiver;
 use fe2o3_amqp::connection::{Connection, ConnectionHandle, Error as ConnectionError};
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 use fe2o3_amqp::sasl_profile::SaslProfile;
@@ -41,7 +42,6 @@ use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::sync::{Mutex, OnceCell, mpsc, watch};
-use tokio::task::JoinSet;
 use tokio::time::timeout;
 use url::Url;
 
@@ -55,8 +55,9 @@ use crate::error::{AmqpError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process::{self, Bus};
 use crate::publisher::{AmqpPublish, AmqpPublisher};
+use crate::reply_link::ReplyHub;
 use crate::sender_links::{SenderLink, SenderLinks};
-use crate::session::{SharedSession, detach_receiver};
+use crate::session::SharedSession;
 use crate::socket::Socket;
 use crate::subscriber::AmqpSubscriber;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
@@ -117,13 +118,15 @@ pub(crate) struct AmqpCore {
     senders: Mutex<SenderLinks>,
     /// The pump tasks of the subscriptions on this connection, each ending a session of its own.
     pub(crate) pumps: Pumps,
-    /// The detaches of reply links still waiting for the peer's answer.
-    detaching: StdMutex<JoinSet<()>>,
+    /// The reply link the requests share.
+    pub(crate) replies: ReplyHub,
     /// Tells the client's socket to end; taken by the shutdown.
     abandon: StdMutex<Option<oneshot::Sender<()>>>,
     pub(crate) closed: AtomicBool,
     pub(crate) container_id: String,
     link_seq: AtomicU64,
+    /// Tells the ids of this connection's requests from those of every other connection.
+    request_token: u64,
     /// The runtime the connection was opened on, which runs every task the connection starts
     /// afterwards: a subscription's session and its pump. A subscription opened from another
     /// runtime (a handler on a dedicated thread) would otherwise leave both there, behind that
@@ -163,28 +166,6 @@ impl AmqpCore {
         Ok(senders.insert(address, SenderLink::new(sender, watch), &self.runtime))
     }
 
-    /// Detaches a request's reply link on the side: the request's answer and its limit do not
-    /// wait for the peer's.
-    pub(crate) fn detach_reply_link(&self, receiver: Receiver) {
-        let mut detaching = self
-            .detaching
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        while detaching.try_join_next().is_some() {}
-        detaching.spawn_on(
-            async move {
-                match timeout(CLOSE_LIMIT, detach_receiver(receiver)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => {
-                        tracing::debug!(error = %err, "amqp reply receiver detach failed");
-                    }
-                    Err(_) => tracing::debug!("amqp reply receiver detach timed out"),
-                }
-            },
-            &self.runtime,
-        );
-    }
-
     /// Closes everything inwards - the subscriptions' sessions, the links, the session carrying
     /// them, then the connection - because each layer has to still be able to route the peer's
     /// answer to the one inside it. Every step runs even after an earlier one fails, and the
@@ -193,14 +174,8 @@ impl AmqpCore {
     async fn close(&self, step: &mut &'static str) -> Result<(), AmqpError> {
         *step = "the subscriptions' sessions";
         let sessions_ended = self.pumps.stop_all().await;
-        *step = "the reply links";
-        let mut detaching = mem::take(
-            &mut *self
-                .detaching
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        while detaching.join_next().await.is_some() {}
+        *step = "the reply link";
+        self.replies.stop().await;
         *step = "the publisher links";
         let senders_result = self.close_senders().await;
         *step = "the publishers' session";
@@ -237,9 +212,15 @@ impl AmqpCore {
         format!("{}-{role}-{seq}", self.container_id)
     }
 
+    /// The id of one request, unique among all connections: it travels as `message-id` too, and a
+    /// broker may drop a message whose `message-id` it has seen on the address. The container id is
+    /// the same for every replica and after a restart, so it is not enough.
     pub(crate) fn correlation_id(&self) -> String {
         let seq = self.link_seq.fetch_add(1, Ordering::Relaxed);
-        format!("{}-corr-{seq}", self.container_id)
+        format!(
+            "{}-corr-{:016x}-{seq}",
+            self.container_id, self.request_token
+        )
     }
 
     /// Begins a subscription's session and attaches its receiver; runs on [`Self::runtime`].
@@ -638,11 +619,13 @@ impl Broker for AmqpBroker {
                     conn,
                     senders: Mutex::default(),
                     pumps: Pumps::new(),
-                    detaching: StdMutex::default(),
+                    replies: ReplyHub::default(),
                     abandon: StdMutex::new(Some(abandon)),
                     closed: AtomicBool::new(false),
                     container_id,
                     link_seq: AtomicU64::new(0),
+                    // The standard library's hasher is seeded from the system's randomness.
+                    request_token: RandomState::new().build_hasher().finish(),
                     runtime: Handle::current(),
                 })))
             })
@@ -807,18 +790,6 @@ impl ConnectedAmqpBroker {
             // The connection's runtime is stopping, so the session it would run on cannot start.
             Err(err) => Err(AmqpError::Session(box_err(err))),
         }
-    }
-
-    /// Attaches a dynamically addressed receiver (the broker names the source), for
-    /// request/reply.
-    pub(crate) async fn attach_dynamic_receiver(core: &AmqpCore) -> Result<Receiver, AmqpError> {
-        core.session
-            .attach_reply_receiver(core.link_name("reply"))
-            .await
-            .map_err(|e| AmqpError::Attach {
-                address: "(dynamic)".to_owned(),
-                source: box_err(e),
-            })
     }
 }
 

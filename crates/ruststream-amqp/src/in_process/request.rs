@@ -17,8 +17,9 @@ use crate::message::{AmqpMessage, Refused};
 ///
 /// The transport mints the private reply address the request advertises, which is the peer's job
 /// on a server (a dynamic terminus), and the request overwrites `reply-to` and `correlation-id` as
-/// the live one does. A reply carrying another correlation id is discarded and the wait continues,
-/// so a late answer to an earlier request cannot resolve this one.
+/// the live one does, with `message-id` carrying the correlation id as well unless the caller set
+/// one. A reply carrying another correlation id is discarded and the wait continues, so a late
+/// answer to an earlier request cannot resolve this one.
 ///
 /// # Errors
 ///
@@ -40,6 +41,11 @@ pub(crate) async fn request(
     delivery
         .headers
         .insert("correlation-id", correlation_id.clone());
+    if delivery.headers.get("message-id").is_none() {
+        delivery
+            .headers
+            .insert("message-id", correlation_id.clone());
+    }
     // The live request sets the property as a string, which is what a responder reads.
     delivery.reply_id = ReplyId::String("correlation-id");
 

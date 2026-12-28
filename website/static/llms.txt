@@ -43,7 +43,7 @@ This site holds the guides, one page per component and the architecture of the c
 - [Publish](https://powersemmi.github.io/ruststream-amqp/latest/components/publishing/): `AmqpPublish`, `Publish` in the prelude, which fails a publish the broker does not accept
 - [Headers](https://powersemmi.github.io/ruststream-amqp/latest/components/publishing/headers/): the well-known headers in the `properties` section, the rest in `application-properties`
 - [Keys](https://powersemmi.github.io/ruststream-amqp/latest/components/publishing/keys/): the partition-key header as the AMQP `group-id`, for message groups
-- [Request-reply](https://powersemmi.github.io/ruststream-amqp/latest/components/request-reply/): `request` over a dynamic reply link, and `RequestTimeout`
+- [Request-reply](https://powersemmi.github.io/ruststream-amqp/latest/components/request-reply/): `request` over the reply link of its connection, and `RequestTimeout`
 - [Responders](https://powersemmi.github.io/ruststream-amqp/latest/components/request-reply/responders/): a handler that answers on the `reply-to` address with the request's correlation in its own AMQP type
 - [Transactions](https://powersemmi.github.io/ruststream-amqp/latest/components/transactions/): `TransactionalPublish`, messages visible together on the commit, and a transaction per delivery under `workers(n)` (feature `transaction`)
 - [AMQP bindings](https://powersemmi.github.io/ruststream-amqp/latest/components/asyncapi/): the `amqp1` protocol and the `x-ruststream-amqp1` extension of the AsyncAPI document

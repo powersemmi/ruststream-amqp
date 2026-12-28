@@ -29,3 +29,34 @@ services:
       interval: 5s
       timeout: 10s
       retries: 12
+
+  # The two RabbitMQ lines a client gets a reply address from: the oldest one and the current one.
+  rabbitmq-4-1:
+    image: rabbitmq:4.1-alpine
+    ports:
+      - "127.0.0.1:5681:5672"
+    volumes:
+      # The user and the queues the request/reply tests publish to: this broker declares nothing
+      # on demand.
+      - ./stand/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+      - ./stand/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/90-stand.conf:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+
+  rabbitmq:
+    image: rabbitmq:4.4-alpine
+    ports:
+      - "127.0.0.1:5682:5672"
+    volumes:
+      # The user and the queues the request/reply tests publish to: this broker declares nothing
+      # on demand.
+      - ./stand/rabbitmq/definitions.json:/etc/rabbitmq/definitions.json:ro
+      - ./stand/rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/90-stand.conf:ro
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 24

@@ -25,15 +25,15 @@ use crate::live;
 use crate::proxy::Proxy;
 
 /// The longest any call here may take to answer before a case calls it hung.
-const HUNG: Duration = Duration::from_secs(10);
+pub(crate) const HUNG: Duration = Duration::from_secs(10);
 /// How long a call whose outcome is held back is watched before the connection is lost.
-const HELD: Duration = Duration::from_secs(1);
+pub(crate) const HELD: Duration = Duration::from_secs(1);
 
-fn address(case: &str) -> String {
+pub(crate) fn address(case: &str) -> String {
     format!("lost.{case}.{}", std::process::id())
 }
 
-async fn connect(url: &str, role: &str) -> ConnectedAmqpBroker {
+pub(crate) async fn connect(url: &str, role: &str) -> ConnectedAmqpBroker {
     timeout(
         HUNG,
         AmqpBroker::new(url)
@@ -45,7 +45,11 @@ async fn connect(url: &str, role: &str) -> ConnectedAmqpBroker {
     .expect("broker connects")
 }
 
-async fn publish(publisher: &AmqpPublisher, to: &str, payload: &[u8]) -> Result<(), AmqpError> {
+pub(crate) async fn publish(
+    publisher: &AmqpPublisher,
+    to: &str,
+    payload: &[u8],
+) -> Result<(), AmqpError> {
     publisher
         .publish(OutgoingMessage::new(to, payload), None)
         .await
@@ -53,7 +57,7 @@ async fn publish(publisher: &AmqpPublisher, to: &str, payload: &[u8]) -> Result<
         .map_err(|refused| refused.into_parts().0)
 }
 
-async fn answer<T>(call: impl Future<Output = T>) -> T {
+pub(crate) async fn answer<T>(call: impl Future<Output = T>) -> T {
     timeout(HUNG, call).await.expect("the call returns")
 }
 
@@ -62,7 +66,7 @@ fn spawn_publish(publisher: AmqpPublisher, to: String) -> JoinHandle<Result<(), 
 }
 
 /// The next payload on `subscriber`, acknowledged.
-async fn take(subscriber: &mut AmqpSubscriber) -> Vec<u8> {
+pub(crate) async fn take(subscriber: &mut AmqpSubscriber) -> Vec<u8> {
     let mut stream = pin!(subscriber.stream());
     let message = answer(stream.next())
         .await
@@ -73,7 +77,7 @@ async fn take(subscriber: &mut AmqpSubscriber) -> Vec<u8> {
     payload
 }
 
-async fn watch(connected: &ConnectedAmqpBroker, address: &str) -> AmqpSubscriber {
+pub(crate) async fn watch(connected: &ConnectedAmqpBroker, address: &str) -> AmqpSubscriber {
     connected
         .subscribe_address(Address::queue(address))
         .await
@@ -393,7 +397,7 @@ async fn a_full_cache_of_an_ended_session_costs_the_shutdown_nothing() {
         .expect("the shutdown succeeds");
 }
 
-/// The reply link of a request is attached on the new session too.
+/// The end of the publishers' session leaves requests working.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_after_the_broker_ended_the_session_is_answered() {
     let Some(url) = live::url("AMQP_TEST_URL") else {
@@ -426,13 +430,13 @@ async fn a_request_after_the_broker_ended_the_session_is_answered() {
 
 /// Has the client close the connection by itself, once the broker has ended a session and before
 /// another is begun.
-async fn give_up_the_connection(proxy: &Proxy) {
+pub(crate) async fn give_up_the_connection(proxy: &Proxy) {
     proxy.repeat_the_session_end();
     answer(proxy.client_gone()).await;
 }
 
 /// Holds the source of `failed` to naming the loss of the connection.
-fn assert_names_the_connection(failed: &AmqpError) {
+pub(crate) fn assert_names_the_connection(failed: &AmqpError) {
     let mut sources = std::iter::successors(failed.source(), |&source| source.source());
     assert!(
         sources.any(|source| format!("{source:?}").contains("ConnectionStopped")),
@@ -722,7 +726,7 @@ async fn a_publish_works_again_after_the_peer_detached_the_sender_link() {
 const LIMIT: Duration = Duration::from_secs(2);
 
 /// Answers every request on `address`.
-async fn responder(url: &str, address: &str) -> JoinHandle<()> {
+pub(crate) async fn responder(url: &str, address: &str) -> JoinHandle<()> {
     let connected = connect(url, "responder").await;
     let mut requests = watch(&connected, address).await;
     tokio::spawn(async move {
@@ -798,8 +802,8 @@ async fn a_request_answers_when_the_peer_goes_silent_after_the_reply() {
     assert_eq!(answered.expect("the reply arrived"), b"pong");
 }
 
-/// The broker's late answer to an attach nobody waits for any more costs the publishers nothing:
-/// their session stays.
+/// A request that gives up on a slow attach leaves the reply link to the next one, and the
+/// publishers' session lives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_publish_works_after_a_request_gave_up_on_a_slow_attach() {
     let Some(url) = live::url("AMQP_TEST_URL") else {
@@ -811,6 +815,11 @@ async fn a_publish_works_after_a_request_gave_up_on_a_slow_attach() {
     let proxy = Proxy::start(&url).await;
     let connected = connect(&proxy.url(), "slowreq").await;
     let publisher = connected.publisher();
+    // The sender link is attached ahead, so the reply link's attach is what the request waits for.
+    answer(publish(&publisher, &target, b"warm up"))
+        .await
+        .expect("publish succeeds");
+    assert_eq!(take(&mut arrived).await, b"warm up");
 
     proxy.freeze_to_client();
     let answered =
@@ -821,14 +830,17 @@ async fn a_publish_works_after_a_request_gave_up_on_a_slow_attach() {
         answered.map(|reply| reply.payload().to_vec())
     );
     proxy.thaw();
-    // The broker detaches only in answer to the client's detach, which the client sends once it
-    // has taken the late attach.
-    answer(proxy.broker_detached()).await;
-    assert_eq!(
-        proxy.server_detaches(),
-        1,
-        "the link nobody took is detached"
-    );
+    // Nobody consumes the request, so the link's attach is all this one waits for.
+    let answering = responder(&url, &address("attach.request.answered")).await;
+    let reply = answer(publisher.request(
+        OutgoingMessage::new(&address("attach.request.answered"), b"ping".as_slice()),
+        HUNG,
+    ))
+    .await
+    .expect("the kept link takes the answer");
+    assert_eq!(reply.payload(), b"pong");
+    assert_eq!(proxy.receivers_attached(), 1, "the link is kept");
+    answering.abort();
 
     answer(publish(&publisher, &target, b"after"))
         .await

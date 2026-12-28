@@ -16,12 +16,10 @@ use ruststream::{
 use crate::bindings;
 
 use crate::broker::{AmqpCore, ConnectedAmqpBroker, CoreCell, Link};
-use crate::error::{AmqpError, box_err};
+use crate::error::AmqpError;
 #[cfg(feature = "testing")]
 use crate::in_process;
-use crate::message::{
-    AmqpMessage, Read, Refused, fill, framed, keep, payload_from_body, read_amqp, to_amqp_message,
-};
+use crate::message::{AmqpMessage, Refused, fill, framed, keep, to_amqp_message};
 use crate::publish_step::AmqpPublishOptions;
 use crate::sender_links::SenderLink;
 
@@ -42,7 +40,7 @@ use crate::sender_links::SenderLink;
 ///
 /// A handler body reaches this publisher through a slot the mount site pairs with
 /// [`Publish`](crate::AmqpPublish). Here it answers each request on the private reply address
-/// the requester named, which is new for every request, so the call site names it:
+/// the requester named, which only the request tells, so the call site names it:
 ///
 /// ```
 /// # mod demo {
@@ -204,62 +202,45 @@ impl RequestReply for AmqpPublisher {
         let correlation_id = core.correlation_id();
         // The destination is the caller's string and outlives the message the conversion takes.
         let address = msg.name();
-        // Held outside the exchange, so it can be detached once the limit has dropped it.
-        let mut attached = None;
         let exchange = async {
-            // A dynamic receiver per request: the broker names a private reply address that lives
-            // as long as the link. Simple and correct; a shared reply link is a later
-            // optimisation.
-            let receiver =
-                attached.insert(ConnectedAmqpBroker::attach_dynamic_receiver(core).await?);
-            let reply_to = receiver
-                .source()
-                .as_ref()
-                .and_then(|source| source.address.clone())
-                .ok_or_else(|| AmqpError::Attach {
-                    address: "(dynamic)".to_owned(),
-                    source: Box::from("the broker did not assign a dynamic reply address"),
-                })?;
+            // The message is built before anything is attached, so one that cannot travel is
+            // refused at once.
             let mut message = to_amqp_message(msg, None).map_err(Refused::into_error)?;
+            // The sender first: a request to an address the broker refuses attaches no reply link.
+            let sender = core.sender_for(address).await?;
+            let link = core
+                .replies
+                .link(&core.conn, || core.link_name("reply"), &core.runtime)?;
+            let reply_to = link.address().await?;
+            // Registered before the request leaves, so no answer can be ahead of its entry, and
+            // with no await since the address, so what is over by now was never sent to.
+            let Some((mut answer, _registered)) = link.register(&correlation_id) else {
+                return Err(link.ended());
+            };
             let properties = message.properties.get_or_insert_with(Properties::default);
             properties.reply_to = Some(reply_to);
             properties.correlation_id = Some(correlation_id.clone().into());
+            // A responder may name the request by either. A `message-id` of the caller's stays.
+            properties
+                .message_id
+                .get_or_insert_with(|| correlation_id.clone().into());
 
-            let sender = core.sender_for(address).await?;
-            send_message(&sender, address, message).await?;
-
-            loop {
-                let delivery = receiver
-                    .recv::<fe2o3_amqp_types::messaging::Body<fe2o3_amqp_types::primitives::Value>>(
-                    )
-                    .await
-                    .map_err(|e| AmqpError::Receive {
-                        address: "(dynamic)".to_owned(),
-                        source: box_err(e),
-                    })?;
-                let message = delivery.into_message();
-                // The private reply address makes foreign traffic unlikely, but correlate
-                // anyway: a late reply to an earlier request must not resolve this one.
-                let (headers, reply_id) = read_amqp(&message);
-                if headers.correlation_id() == Some(correlation_id.as_str()) {
-                    let read = Read {
-                        payload: payload_from_body(message.body, "(dynamic)")?,
-                        headers,
-                        reply_id,
-                    };
-                    // A reply is a message of its own, with no prior attempt to count.
-                    return Ok(AmqpMessage::settled(read, None));
+            let sent = send_message(&sender, address, message);
+            // The answer, or the link's end, can be ahead of the publish's outcome.
+            let answered = tokio::select! {
+                biased;
+                answered = &mut answer => answered,
+                sent = sent => {
+                    sent?;
+                    answer.await
                 }
-            }
+            };
+            answered.unwrap_or_else(|_| Err(link.ended()))
         };
 
-        let result = tokio::time::timeout(timeout, exchange)
+        tokio::time::timeout(timeout, exchange)
             .await
-            .unwrap_or(Err(AmqpError::RequestTimeout));
-        if let Some(receiver) = attached {
-            core.detach_reply_link(receiver);
-        }
-        result
+            .unwrap_or(Err(AmqpError::RequestTimeout))
     }
 }
 
