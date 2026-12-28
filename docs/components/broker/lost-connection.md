@@ -18,7 +18,7 @@ By default the rest of the service runs on: the [health probe](api:ruststream::r
 A publish waiting for the broker's outcome returns [`AmqpError::Publish`](api:ruststream_amqp::AmqpError::Publish) with the client's reason as its source.
 The message may have reached the broker, so sending it again can deliver it twice.
 A [transaction](../transactions/index.md) step waiting for the broker returns an error too.
-A later publish returns an error, and so does a [request](../request-reply/index.md).
+A later publish, transaction or [request](../request-reply/index.md) returns an error that says the connection is gone.
 A service that only publishes learns of the loss from these errors.
 
 ## A session the broker ends
@@ -30,6 +30,7 @@ The refused publish returns [`AmqpError::Attach`](api:ruststream_amqp::AmqpError
 Every publish waiting for its outcome at that moment returns `AmqpError::Publish`.
 One of those may have reached the broker, and the crate sends none of them again.
 The next publish opens a new session on the same connection, and each address attaches its link again on its first publish.
+If the connection has gone by then, the error names the connection.
 The subscriptions read on.
 A [transaction](../transactions/index.md) open at that moment is lost: its publishes and its commit return errors, and the next transaction works.
 
