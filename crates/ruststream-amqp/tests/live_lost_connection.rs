@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use futures::StreamExt;
-use ruststream::runtime::{HealthState, RustStreamError, SubscriptionEnd};
+use ruststream::runtime::{HealthState, RunningApp, RustStreamError, SubscriptionEnd};
 use ruststream::{
     Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, RequestReply,
     Settle, Subscriber,
@@ -423,6 +423,13 @@ async fn a_request_after_the_broker_ended_the_session_is_answered() {
         .expect("the shutdown succeeds");
 }
 
+/// Has the client close the connection by itself, once the broker has ended a session and before
+/// another is begun.
+async fn give_up_the_connection(proxy: &Proxy) {
+    proxy.repeat_the_session_end();
+    answer(proxy.client_gone()).await;
+}
+
 #[derive(Debug, Serialize, Deserialize, ruststream_amqp::prelude::Outgoing)]
 struct Order(u32);
 
@@ -458,11 +465,46 @@ macro_rules! receipts_service {
 receipts_service!(shut_down);
 receipts_service!(fail_fast);
 receipts_service!(stays_up);
+receipts_service!(fail_fast_closed);
+receipts_service!(stays_up_closed);
 
-/// Starts `app` on a connection through a proxy and cuts it while the handler waits for the
+/// How the connection under a service is lost.
+#[derive(Clone, Copy)]
+enum Loss {
+    /// The sockets close.
+    Cut,
+    /// The broker ends the publishers' session, and the client then gives up the connection.
+    Closed,
+}
+
+impl Loss {
+    /// Makes ready, before the order whose receipt stays without an outcome is published.
+    fn prepare(self, proxy: &Proxy) {
+        match self {
+            // The delivery gets through, and nothing after it.
+            Self::Cut => proxy.freeze_after_next_transfer_to_client(),
+            // The delivery gets through, and no outcome after it.
+            Self::Closed => proxy.withhold_outcomes_after_next_transfer_to_client(),
+        }
+    }
+
+    /// Loses the connection while the handler waits for that outcome.
+    async fn happen(self, proxy: &Proxy) {
+        match self {
+            Self::Cut => proxy.cut(),
+            Self::Closed => {
+                proxy.end_session_from_the_broker_side();
+                answer(proxy.broker_ended_a_session()).await;
+                give_up_the_connection(proxy).await;
+            }
+        }
+    }
+}
+
+/// Starts `app` on a connection through a proxy and loses it while the handler waits for the
 /// outcome of its publish.
-macro_rules! cut_while_the_handler_publishes {
-    ($url:expr, $service:ident, $end:expr) => {{
+macro_rules! lose_while_the_handler_publishes {
+    ($url:expr, $service:ident, $end:expr, $loss:expr) => {{
         let watcher = connect($url, stringify!($service)).await;
         let mut issued = watch(&watcher, &$service::receipts()).await;
         let proxy = Proxy::start($url).await;
@@ -482,13 +524,13 @@ macro_rules! cut_while_the_handler_publishes {
             .expect("publish succeeds");
         assert_eq!(take(&mut issued).await, b"1");
 
-        // The delivery gets through, and nothing after it: the handler's outcome never arrives.
-        proxy.freeze_after_next_transfer_to_client();
+        // The handler's outcome never arrives.
+        $loss.prepare(&proxy);
         publish(&sender, &$service::orders(), b"2")
             .await
             .expect("publish succeeds");
         assert_eq!(take(&mut issued).await, b"2");
-        proxy.cut();
+        $loss.happen(&proxy).await;
         app
     }};
 }
@@ -498,17 +540,15 @@ async fn a_service_whose_handler_was_publishing_at_the_cut_shuts_down() {
     let Some(url) = live::url("AMQP_TEST_URL") else {
         return;
     };
-    let app = cut_while_the_handler_publishes!(&url, shut_down, SubscriptionEnd::Log);
+    let app = lose_while_the_handler_publishes!(&url, shut_down, SubscriptionEnd::Log, Loss::Cut);
 
     let _ = answer(app.shutdown()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_service_that_fails_fast_stops_by_itself_when_the_connection_is_lost() {
-    let Some(url) = live::url("AMQP_TEST_URL") else {
-        return;
-    };
-    let app = cut_while_the_handler_publishes!(&url, fail_fast, SubscriptionEnd::FailFast);
+/// Holds `app`, built to fail fast, to stopping by itself with the dispatch error.
+// The running service is not `Sync`, and each of these is awaited by the test that started it.
+#[allow(clippy::future_not_send)]
+async fn assert_fails_fast(app: RunningApp) {
     let health = app.health();
 
     answer(app.stopping()).await;
@@ -526,12 +566,9 @@ async fn a_service_that_fails_fast_stops_by_itself_when_the_connection_is_lost()
 }
 
 /// The default: the subscription is over and leaves the probe's count, and the service stays up.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_service_stays_up_without_its_subscription_when_the_connection_is_lost() {
-    let Some(url) = live::url("AMQP_TEST_URL") else {
-        return;
-    };
-    let app = cut_while_the_handler_publishes!(&url, stays_up, SubscriptionEnd::Log);
+// The running service is not `Sync`, and each of these is awaited by the test that started it.
+#[allow(clippy::future_not_send)]
+async fn assert_stays_up(app: RunningApp) {
     let health = app.health();
     answer(async {
         while health.subscriptions().active != 0 {
@@ -550,6 +587,53 @@ async fn a_service_stays_up_without_its_subscription_when_the_connection_is_lost
         health.state()
     );
     let _ = answer(app.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_that_fails_fast_stops_by_itself_when_the_connection_is_lost() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let app =
+        lose_while_the_handler_publishes!(&url, fail_fast, SubscriptionEnd::FailFast, Loss::Cut);
+    assert_fails_fast(app).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_stays_up_without_its_subscription_when_the_connection_is_lost() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let app = lose_while_the_handler_publishes!(&url, stays_up, SubscriptionEnd::Log, Loss::Cut);
+    assert_stays_up(app).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_that_fails_fast_stops_by_itself_when_the_client_gives_up_the_connection() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let app = lose_while_the_handler_publishes!(
+        &url,
+        fail_fast_closed,
+        SubscriptionEnd::FailFast,
+        Loss::Closed
+    );
+    assert_fails_fast(app).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_stays_up_without_its_subscription_when_the_client_gives_up_the_connection() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let app = lose_while_the_handler_publishes!(
+        &url,
+        stays_up_closed,
+        SubscriptionEnd::Log,
+        Loss::Closed
+    );
+    assert_stays_up(app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

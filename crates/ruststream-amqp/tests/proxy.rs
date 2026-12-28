@@ -50,6 +50,8 @@ struct State {
     withheld: u64,
     /// Freeze as soon as the next transfer to the client has been forwarded.
     freeze_after_transfer: bool,
+    /// Withhold the broker's outcomes once the next transfer to the client has been forwarded.
+    withhold_after_transfer: bool,
     /// How long every frame is on its way, in each direction.
     delay: Duration,
 }
@@ -72,6 +74,8 @@ struct Seen {
     client_ends: usize,
     /// Ends the broker sent to the client.
     server_ends: usize,
+    /// The latest of them, as it was sent.
+    server_end: Option<Vec<u8>>,
     /// The client's answers to the detaches this proxy asked for are not the broker's to see.
     swallow_detach: Vec<(u16, u32)>,
     /// The same for an end this proxy asked for, by channel.
@@ -193,6 +197,13 @@ impl Proxy {
         self.shared
             .state
             .send_modify(|state| state.to_client_frozen = true);
+    }
+
+    /// From the next transfer to the client on, the broker's outcomes are withheld.
+    pub(crate) fn withhold_outcomes_after_next_transfer_to_client(&self) {
+        self.shared
+            .state
+            .send_modify(|state| state.withhold_after_transfer = true);
     }
 
     pub(crate) fn freeze_after_next_transfer_to_client(&self) {
@@ -345,6 +356,19 @@ impl Proxy {
         let (channel, _) = seen.sender.expect("the client attached a sender");
         seen.swallow_end = Some(channel);
         seen.ask_broker(channel, &[0x00, 0x53, END, 0x45]);
+    }
+
+    /// Sends the client the broker's latest end of a session once more. The client has no session
+    /// for it any more, so it closes the whole connection itself. No session must have been begun
+    /// since, or it is that one which is ended.
+    pub(crate) fn repeat_the_session_end(&self) {
+        let seen = self.shared.seen();
+        let end = seen.server_end.clone().expect("the broker ended a session");
+        seen.to_client
+            .as_ref()
+            .expect("a connection is open")
+            .send((Instant::now(), end))
+            .expect("the connection is open");
     }
 }
 
@@ -510,7 +534,10 @@ async fn write(
                         let freeze = state.freeze_after_transfer;
                         state.freeze_after_transfer = false;
                         state.to_client_frozen |= freeze;
-                        freeze
+                        let withhold = state.withhold_after_transfer;
+                        state.withhold_after_transfer = false;
+                        state.withheld |= u64::from(withhold) << DISPOSITION;
+                        freeze || withhold
                     })
                 }
                 Some((_, DETACH, _)) => {
@@ -519,7 +546,10 @@ async fn write(
                     false
                 }
                 Some((_, END, _)) => {
-                    shared.seen().server_ends += 1;
+                    let mut seen = shared.seen();
+                    seen.server_ends += 1;
+                    seen.server_end = Some(frame.clone());
+                    drop(seen);
                     shared.moved.notify_waiters();
                     false
                 }
