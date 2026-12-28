@@ -22,6 +22,7 @@ use ruststream::{
 use ruststream_amqp::{AmqpAddress, AmqpBroker, AmqpSubscriber, ConnectedAmqpBroker};
 
 use crate::live;
+use crate::proxy::Proxy;
 
 /// Start-and-stop cycles per test: enough that a race lost one stop in four cannot pass by luck.
 const CYCLES: usize = 16;
@@ -113,6 +114,36 @@ async fn a_shutdown_under_an_open_subscription_reports_no_error() {
             );
         }
     }
+}
+
+/// A subscription the broker refused is reported once its session has ended. An end still under way
+/// then can be answered after the connection's close was sent, which fails the shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_subscription_leaves_no_session_behind() {
+    let Some(url) = test_url() else { return };
+    let proxy = Proxy::start(&url).await;
+    let connected = AmqpBroker::new(proxy.url())
+        .connect()
+        .await
+        .expect("broker connects");
+    // An answer to an end nobody waited for is two of these away when the refusal is reported.
+    let distance = Duration::from_millis(250);
+    proxy.delay(distance);
+
+    // The stand's broker creates nothing under `closed.`.
+    let refused = connected
+        .subscribe_address(AmqpAddress::queue("closed.shutdown.refused"))
+        .await
+        .map(drop)
+        .expect_err("the broker has no such address");
+    assert!(refused.is_address_not_found(), "{refused}");
+    // The proxy counts an end just after it has forwarded it, hence a wait rather than a look.
+    tokio::time::timeout(distance, proxy.broker_ended_a_session())
+        .await
+        .expect("the session has ended by the time the refusal is reported");
+
+    proxy.delay(Duration::ZERO);
+    connected.shutdown().await.expect("shutdown succeeds");
 }
 
 /// The in-process transport answers a settlement after shutdown the way a server connection
