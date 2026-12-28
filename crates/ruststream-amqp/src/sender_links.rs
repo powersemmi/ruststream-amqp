@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
+use std::future::Future;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,11 +14,11 @@ use fe2o3_amqp::link::{DetachError, ErrorRecovery, LinkStateError, SendError, Se
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use tokio::runtime::Handle;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 use tokio::task::{JoinSet, unconstrained};
 
 use crate::error::{AmqpError, box_err};
-use crate::session::{Ended, Watch, reason};
+use crate::session::{Ended, Watch, session_end};
 
 /// How many sender links stay attached for later publishes.
 // Why bounded, and why this low: a server limits the links of a session (`RabbitMQ` allows 256 by
@@ -35,6 +36,15 @@ pub(crate) struct SendFailure {
 }
 
 impl SendFailure {
+    /// The session ended, for this reason, under a send or under the wait for its outcome.
+    fn stopped(why: SessionStopReason) -> Self {
+        Self {
+            source: box_err(LinkStateError::SessionStopped(why)),
+            link_lost: true,
+            session_stopped: true,
+        }
+    }
+
     /// A failure after which the client says `recovery` is what the link needs.
     pub(crate) fn new<E>(error: E, recovery: ErrorRecovery) -> Self
     where
@@ -56,6 +66,14 @@ pub(crate) const fn stops_the_session(recovery: ErrorRecovery) -> bool {
     )
 }
 
+/// Whether `error` is the client's answer for an outcome it has no reason for.
+fn is_unexplained(error: &(dyn StdError + Send + Sync + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<SendError>(),
+        Some(SendError::LinkStateError(LinkStateError::IllegalState))
+    )
+}
+
 impl From<SendError> for SendFailure {
     fn from(error: SendError) -> Self {
         let recovery = error.recovery();
@@ -67,10 +85,7 @@ impl From<SendError> for SendFailure {
 // boxing the sender would put a pointer chase into every publish.
 #[allow(clippy::large_enum_variant)]
 enum Slot {
-    Live {
-        sender: Sender,
-        ended: Ended,
-    },
+    Live(Sender),
     /// A publish found the link unusable, for this reason.
     Failed(String),
     Closed,
@@ -87,7 +102,13 @@ enum Slot {
 /// awaits that answer, and leaves a publish that raced the teardown with an empty slot to report
 /// `NotConnected` against rather than a link the peer has already forgotten.
 pub(crate) struct SenderLink {
+    /// Held for one send at a time, which keeps the order of the transfers, and not while a
+    /// publish waits for its outcome.
     slot: Mutex<Slot>,
+    /// Read by every publish that waits for an outcome. The close takes it for writing, so it
+    /// detaches only once no outcome is due.
+    due: RwLock<()>,
+    ended: Ended,
     /// Set with [`Slot::Failed`], and by the session's owner once the session is over, for the
     /// cache to read without waiting for the slot.
     failed: Arc<AtomicBool>,
@@ -96,82 +117,127 @@ pub(crate) struct SenderLink {
 impl SenderLink {
     pub(crate) fn new(sender: Sender, watch: Watch) -> Self {
         let Watch { ended, lost } = watch;
-        Self::holding(Slot::Live { sender, ended }, lost)
+        Self::holding(Slot::Live(sender), ended, lost)
     }
 
-    fn holding(slot: Slot, failed: Arc<AtomicBool>) -> Self {
+    fn holding(slot: Slot, ended: Ended, failed: Arc<AtomicBool>) -> Self {
         Self {
             slot: Mutex::new(slot),
+            due: RwLock::new(()),
+            ended,
             failed,
         }
     }
 
-    /// Runs `send` against the live link until it answers or the session ends, or reports
-    /// [`AmqpError::NotConnected`] once the link is closed. The outcome is asked for first, so one
-    /// that has arrived wins over the end of the session.
-    // The guard intentionally spans the call: one link cannot carry two transfers at once, so
-    // serialising publishers on the slot is the point rather than an oversight.
+    /// Sends over the live link and waits for the outcome, or reports [`AmqpError::NotConnected`]
+    /// once the link is closed.
+    ///
+    /// `start` sends and hands out the outcome still to come. The link is held for `start` alone,
+    /// so publishes overlap and their transfers keep the order in which they were started. The
+    /// outcome is asked for before the session's end, so one that has arrived wins over it.
+    ///
+    /// # Cancel safety
+    ///
+    /// A future dropped while it waits for the outcome leaves the other publishes as they are.
+    // The guard of `slot` intentionally spans `start`: the client's sender takes one send at a time.
     #[allow(clippy::significant_drop_tightening)]
-    pub(crate) async fn send<F, T>(&self, address: &str, send: F) -> Result<T, AmqpError>
+    pub(crate) async fn send<F, S, T>(&self, address: &str, start: F) -> Result<T, AmqpError>
     where
-        F: AsyncFnOnce(&mut Sender) -> Result<T, SendFailure>,
+        F: AsyncFnOnce(&mut Sender) -> Result<S, SendFailure>,
+        S: Future<Output = Result<T, SendFailure>>,
     {
         let publish = |source| AmqpError::Publish {
             address: address.to_owned(),
             source,
         };
-        let mut slot = self.slot.lock().await;
-        let failure = match &mut *slot {
-            Slot::Live { sender, ended } => {
-                let (failure, untold) = tokio::select! {
-                    biased;
-                    answer = send(sender) => match answer {
-                        Ok(value) => return Ok(value),
-                        Err(failure) => {
-                            let untold = failure.session_stopped;
-                            (failure, untold)
-                        }
-                    },
-                    ended = &mut *ended => {
-                        let failure = SendFailure {
-                            source: box_err(LinkStateError::SessionStopped(reason(ended))),
-                            link_lost: true,
-                            session_stopped: true,
-                        };
-                        (failure, false)
+        let mut ended = self.ended.clone();
+        let (outcome, _due) = {
+            let mut slot = self.slot.lock().await;
+            let failure = match &mut *slot {
+                Slot::Live(sender) => {
+                    let started = tokio::select! {
+                        biased;
+                        started = start(sender) => started,
+                        why = session_end(&mut ended) => Err(SendFailure::stopped(why)),
+                    };
+                    match started {
+                        // Never waits: only the close writes, once it has emptied the slot.
+                        Ok(outcome) => Ok((outcome, self.due.read().await)),
+                        Err(failure) => Err(failure),
                     }
-                };
-                // The client can answer a send before the session's owner has heard of the end.
-                // The publish returns only once every link of that session is marked, so the next
-                // one uses none of them. The wait ends with the session: the owner is at most
-                // attaching on it, and that attach fails as the session stops.
-                if untold {
-                    let _ = ended.await;
                 }
-                failure
+                Slot::Failed(why) => {
+                    return Err(publish(Box::from(format!(
+                        "the link failed under an earlier publish, so this message was not sent: \
+                         {why}"
+                    ))));
+                }
+                Slot::Closed => return Err(AmqpError::NotConnected),
+            };
+            match failure {
+                Ok(started) => started,
+                Err(failure) => {
+                    // The client can answer a send before the session's owner has heard of the
+                    // end. The publish returns only once every link of that session is marked,
+                    // so the next one uses none of them. The wait ends with the session: the
+                    // owner is at most attaching on it, and that attach fails as it stops.
+                    if failure.session_stopped {
+                        session_end(&mut ended).await;
+                    }
+                    if failure.link_lost {
+                        self.lose(&mut slot, failure.source.to_string());
+                    }
+                    return Err(publish(failure.source));
+                }
             }
-            Slot::Failed(why) => {
-                return Err(publish(Box::from(format!(
-                    "the link failed under an earlier publish, so this message was not sent: {why}"
-                ))));
-            }
-            Slot::Closed => return Err(AmqpError::NotConnected),
         };
+        let answer = tokio::select! {
+            biased;
+            answer = outcome => answer,
+            why = session_end(&mut ended) => Err(SendFailure::stopped(why)),
+        };
+        let failure = match answer {
+            Ok(value) => return Ok(value),
+            Err(failure) => failure,
+        };
+        if failure.session_stopped {
+            session_end(&mut ended).await;
+        }
+        // The message was sent, so the reason is this publish's own. The one exception is the
+        // client's "illegal state": it is all that is left to say for an outcome whose link was
+        // dropped by the publish that found it detached, and that one holds the reason.
+        let unexplained = is_unexplained(&*failure.source);
+        if !failure.link_lost && !unexplained {
+            return Err(publish(failure.source));
+        }
+        let mut slot = self.slot.lock().await;
+        if let (true, Slot::Failed(why)) = (unexplained, &*slot) {
+            return Err(publish(Box::from(why.clone())));
+        }
         if failure.link_lost {
-            // The next publish to the address attaches a link of its own.
-            *slot = Slot::Failed(failure.source.to_string());
-            self.failed.store(true, Ordering::Release);
+            self.lose(&mut slot, failure.source.to_string());
         }
         Err(publish(failure.source))
+    }
+
+    /// Marks the link unusable, so the next publish to the address attaches one of its own.
+    /// Dropping the client's sender here resolves the outcomes still pending on it.
+    fn lose(&self, slot: &mut Slot, why: String) {
+        if matches!(slot, Slot::Live(_)) {
+            *slot = Slot::Failed(why);
+        }
+        self.failed.store(true, Ordering::Release);
     }
 
     async fn close(&self, address: &str) -> Result<(), AmqpError> {
         // Take the link out under the lock and close it outside: a publish that races the
         // teardown then finds an empty slot instead of waiting on the close.
         let taken = mem::replace(&mut *self.slot.lock().await, Slot::Closed);
-        let Slot::Live { sender, .. } = taken else {
+        let Slot::Live(sender) = taken else {
             return Ok(());
         };
+        // The outcomes still due come first: a detach can be answered ahead of them.
+        drop(self.due.write().await);
         // There is nothing to close a link on once its session is over.
         if self.failed.load(Ordering::Acquire) {
             return Ok(());
@@ -315,11 +381,13 @@ impl SenderLinks {
 
 #[cfg(test)]
 mod tests {
+    use tokio::sync::watch;
+
     use super::*;
 
     /// A link with nothing attached, which needs no server and closes at once.
     fn detached() -> SenderLink {
-        SenderLink::holding(Slot::Closed, Arc::default())
+        SenderLink::holding(Slot::Closed, watch::channel(None).1, Arc::default())
     }
 
     fn add(links: &mut SenderLinks, address: &str) -> Arc<SenderLink> {
@@ -347,7 +415,8 @@ mod tests {
     async fn a_link_whose_session_is_over_is_forgotten() {
         let mut links = SenderLinks::default();
         let lost = Arc::new(AtomicBool::new(false));
-        let link = SenderLink::holding(Slot::Closed, Arc::clone(&lost));
+        let ended = watch::channel(None).1;
+        let link = SenderLink::holding(Slot::Closed, ended, Arc::clone(&lost));
         links.insert("gone", link, &Handle::current());
         add(&mut links, "kept");
 

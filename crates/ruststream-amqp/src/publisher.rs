@@ -131,7 +131,12 @@ pub(crate) async fn send_message(
     message: Message<Data>,
 ) -> Result<(), AmqpError> {
     let outcome = link
-        .send(address, async |sender| Ok(sender.send(message).await?))
+        .send(address, async |sender| {
+            // Batchable only hands the outcome out apart from the send: neither `ActiveMQ`
+            // Artemis nor `RabbitMQ` holds it back for that.
+            let outcome = sender.send_batchable(message).await?;
+            Ok(async move { Ok(outcome.await?) })
+        })
         .await?;
     accepted(outcome, address)
 }
