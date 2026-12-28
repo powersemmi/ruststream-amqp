@@ -6,6 +6,10 @@
 //! stop as `IllegalState`. The race lost roughly one stop in four, so one cycle proves nothing and
 //! the test runs many.
 //!
+//! A subscription the broker refuses has a session too, and the same holds for it: the refusal is
+//! reported once that session has ended. These cases hold the broker's answer to the end back
+//! through [`Proxy`], so one run decides.
+//!
 //! Start a broker with `just brokers-up` (`ActiveMQ` Artemis), then:
 //! `AMQP_TEST_URL=amqp://artemis:artemis@127.0.0.1:5672 cargo test --all-features -- --test-threads=1`.
 
@@ -20,8 +24,12 @@ use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscriber,
 };
 use ruststream_amqp::{AmqpAddress, AmqpBroker, AmqpSubscriber, ConnectedAmqpBroker};
+use tokio::time::timeout;
 
 use crate::live;
+use crate::live_lost_connection::{HELD, answer, connect};
+use crate::live_overlapping::SHUT_DOWN;
+use crate::proxy::Proxy;
 
 /// Start-and-stop cycles per test: enough that a race lost one stop in four cannot pass by luck.
 const CYCLES: usize = 16;
@@ -61,7 +69,7 @@ async fn consume_one(
     }
     {
         let mut stream = pin!(subscriber.stream());
-        let delivery = tokio::time::timeout(RECV_TIMEOUT, stream.next())
+        let delivery = timeout(RECV_TIMEOUT, stream.next())
             .await
             .expect("the delivery arrives")
             .expect("the stream is open")
@@ -102,7 +110,7 @@ async fn a_shutdown_under_an_open_subscription_reports_no_error() {
         // The shutdown ended the subscription: the stream hands over what it had already
         // received and then ends, and none of those deliveries can be settled any more.
         let mut stream = pin!(subscriber.stream());
-        while let Some(next) = tokio::time::timeout(RECV_TIMEOUT, stream.next())
+        while let Some(next) = timeout(RECV_TIMEOUT, stream.next())
             .await
             .expect("the ended subscription does not wait")
         {
@@ -135,7 +143,7 @@ async fn the_in_process_transport_refuses_a_settlement_after_shutdown() {
         .await
         .expect("publish succeeds");
     let mut stream = pin!(subscriber.stream());
-    let delivery = tokio::time::timeout(RECV_TIMEOUT, stream.next())
+    let delivery = timeout(RECV_TIMEOUT, stream.next())
         .await
         .expect("the delivery arrives")
         .expect("the stream is open")
@@ -146,4 +154,91 @@ async fn the_in_process_transport_refuses_a_settlement_after_shutdown() {
         delivery.ack().await.is_err(),
         "an ack after shutdown reported success"
     );
+}
+
+/// An address the stand does not create on first use, so an attach to it is refused.
+fn missing(case: &str) -> String {
+    format!("closed.{case}.{}", std::process::id())
+}
+
+/// A refused subscription is reported only once the peer has answered the end of its session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_subscription_waits_for_the_end_of_its_session() {
+    let Some(url) = test_url() else { return };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "refused").await;
+
+    proxy.hold_next_end();
+    {
+        let mut subscribing =
+            pin!(connected.subscribe_address(AmqpAddress::queue(missing("waits"))));
+        tokio::select! {
+            _ = &mut subscribing => panic!("the refusal came before the session ended"),
+            () = answer(proxy.end_held()) => {}
+        }
+        assert!(
+            timeout(HELD, &mut subscribing).await.is_err(),
+            "the refusal came while the end was unanswered"
+        );
+        proxy.release_end();
+        let refused = answer(subscribing)
+            .await
+            .map(drop)
+            .expect_err("the broker has no such address");
+        assert!(refused.is_address_not_found(), "{refused}");
+    }
+
+    answer(connected.shutdown())
+        .await
+        .expect("shutdown succeeds");
+}
+
+/// A subscription given up while its refused session is ending still holds the shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subscription_given_up_while_its_session_ends_holds_the_shutdown() {
+    let Some(url) = test_url() else { return };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "given-up").await;
+
+    proxy.hold_next_end();
+    let subscribing = connected.subscribe_address(AmqpAddress::queue(missing("given-up")));
+    assert!(
+        timeout(HELD, subscribing).await.is_err(),
+        "the refusal came while the end was unanswered"
+    );
+    answer(proxy.end_held()).await;
+    let mut shutting_down = tokio::spawn(connected.shutdown());
+    assert!(
+        timeout(HELD, &mut shutting_down).await.is_err(),
+        "the connection closed before the session ended"
+    );
+    proxy.release_end();
+    answer(shutting_down)
+        .await
+        .expect("the shutdown does not panic")
+        .expect("shutdown succeeds");
+}
+
+/// A peer that never answers the end holds neither the refusal nor the shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_that_never_ends_the_session_holds_neither_the_refusal_nor_the_shutdown() {
+    let Some(url) = test_url() else { return };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url(), "unanswered").await;
+
+    proxy.hold_next_end();
+    let refused = timeout(
+        SHUT_DOWN,
+        connected.subscribe_address(AmqpAddress::queue(missing("unanswered"))),
+    )
+    .await
+    .expect("the refusal does not wait for a silent peer")
+    .map(drop)
+    .expect_err("the broker has no such address");
+    assert!(refused.is_address_not_found(), "{refused}");
+
+    let shut_down = timeout(SHUT_DOWN, connected.shutdown())
+        .await
+        .expect("the shutdown does not wait for a silent peer");
+    shut_down.expect("shutdown succeeds");
 }

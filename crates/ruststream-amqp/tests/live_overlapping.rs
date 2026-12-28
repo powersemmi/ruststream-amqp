@@ -16,7 +16,7 @@ use crate::live_lost_connection::{HUNG, address, answer, connect, publish, watch
 use crate::proxy::Proxy;
 
 /// What the broker's own limit on a shutdown is, with room to spare.
-const SHUT_DOWN: Duration = Duration::from_secs(8);
+pub(crate) const SHUT_DOWN: Duration = Duration::from_secs(8);
 /// How many publishes wait when a link, a session or a connection is taken away.
 const WAITING: usize = 20;
 
