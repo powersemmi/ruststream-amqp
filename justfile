@@ -41,6 +41,8 @@ test-brokers: brokers-up
     # This recipe starts the stand, so a gated test that skips itself here is a fault, not a
     # developer without a broker.
     AMQP_TEST_URL=amqp://artemis:artemis@127.0.0.1:5672 \
+    AMQP_TEST_RABBITMQ_41_URL=amqp://rabbit:rabbit@127.0.0.1:5681 \
+    AMQP_TEST_RABBITMQ_URL=amqp://rabbit:rabbit@127.0.0.1:5682 \
     AMQP_TEST_TLS_URL=amqps://localhost:5671 \
     AMQP_TEST_TLS_PLAIN_URL=amqps://artemis:artemis@localhost:5673 \
     AMQP_TEST_TLS_DIR={{justfile_directory()}}/.stand-tls \

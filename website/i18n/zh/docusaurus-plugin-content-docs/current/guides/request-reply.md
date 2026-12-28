@@ -36,7 +36,7 @@ import TabItem from '@theme/TabItem';
 </Tabs>
 
 请求到达[应答方](../components/request-reply/responders.md)时，`reply-to` 消息头中带着它的回复地址，`ctx.headers().reply_to()` 读取这个地址。
-`quote` 通过它的 `Answers` 槽位用 `to(reply_to)` 发布价格，因为每个请求的地址都不同。
+`quote` 通过它的 `Answers` 槽位用 `to(reply_to)` 发布价格，因为只有请求本身给出这个地址。
 因此 `Price` 不声明自己的地址。
 答复带着请求的 `correlation-id`，并保持请求方写入时的类型：处理器通过 `Ctx<ReplyCorrelation>` 读取它，用 `.correlation_id(..)` 设置它。请求方只接收 id 相符的答复。
 没有价格的商品得不到答复，请求方的超时结束等待。
@@ -68,14 +68,15 @@ import TabItem from '@theme/TabItem';
 `price_order` 读取订单，并在 `prices.quote` 上询问每个订单的价格。
 `Pricing` 槽位的约束是 `Out<impl RequestReply, _>`：函数体声明它需要请求-响应，而不指明 Broker。
 应用把这个槽位与普通的 `Publish` 策略配对，该策略的发布者 [`AmqpPublisher`](../components/publishing/index.md) 支持请求-响应。
-[`request`](../components/request-reply/index.md) 附加一条动态接收链路，于是 Broker 为这一个请求创建一个私有的回复地址。
-它发布问题，设置好 `reply-to` 和 `correlation-id`，并以第一个相符的答复完成。
-ActiveMQ Artemis 用一个临时队列支撑动态链路。
+[`request`](../components/request-reply/index.md) 在 `reply-to` 中给出一个私有的回复地址。同一连接的所有请求共用这一个地址，它一直保留到服务关闭。
+`request` 发布问题，设置好 `reply-to` 和 `correlation-id`，并以第一个相符的答复完成。
+ActiveMQ Artemis 和 RabbitMQ 用临时队列支撑这个地址。
+RabbitMQ 从 4.1 起提供这样的地址，而且要求用户有创建队列的权限。
+RabbitMQ 4.0 不提供回复地址，请求返回 `AmqpError::Attach`。
 问题是一条原始消息，所以函数体自己编码问题并解码答复，这里用的是 `serde_json`。
 价格得知后，订单的回复 `Priced` 随即发出。
 
 无人应答的请求在超时（这里是两秒）后返回 [`AmqpError::RequestTimeout`](../components/broker/errors.md) 错误。
-无论哪种情况，回复链路都会被分离。
 30 秒后，[`retry_after`](../components/settlement/retry-after.md) 让订单回来，再询问一次。
 延迟副本在进程内存中等待，因此进程若在这段暂停中崩溃，丢失的是这次重试。
 被拒绝的原始消息仍在 Broker 放置它的地方，ActiveMQ Artemis 默认放在 `DLQ`。

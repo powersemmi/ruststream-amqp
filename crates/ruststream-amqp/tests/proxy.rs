@@ -64,6 +64,8 @@ struct Seen {
     senders: Vec<(u16, u32)>,
     /// The same for its latest receiver link.
     receiver: Option<(u16, u32)>,
+    /// How many receiver links it attached.
+    receivers: usize,
     /// Outcomes of the broker's that were withheld.
     outcomes_withheld: usize,
     /// Transfers the broker sent to the client.
@@ -297,6 +299,11 @@ impl Proxy {
         self.shared.until(|seen| seen.server_transfers > 0).await;
     }
 
+    /// How many receiver links the client has attached.
+    pub(crate) fn receivers_attached(&self) -> usize {
+        self.shared.seen().receivers
+    }
+
     /// Resolves once the client has sent an end of a session.
     pub(crate) async fn client_ended_a_session(&self) {
         while self.shared.seen().client_ends == 0 {
@@ -348,6 +355,15 @@ impl Proxy {
         let mut seen = self.shared.seen();
         let (channel, handle) = seen.receiver.expect("the client attached a receiver");
         seen.ask_detach(channel, handle);
+    }
+
+    /// Has the broker end the session of the client's latest receiver link, which the client did
+    /// not ask for.
+    pub(crate) fn end_receiving_session_from_the_broker_side(&self) {
+        let mut seen = self.shared.seen();
+        let (channel, _) = seen.receiver.expect("the client attached a receiver");
+        seen.swallow_end = Some(channel);
+        seen.ask_broker(channel, &[0x00, 0x53, END, 0x45]);
     }
 
     /// The same for the session of that link: the broker ends it, and the connection stays up.
@@ -455,7 +471,10 @@ fn inspect(seen: &mut Seen, frame: &[u8]) -> bool {
                 seen.sender = Some((channel, handle));
                 seen.senders.push((channel, handle));
             }
-            Some((handle, true)) => seen.receiver = Some((channel, handle)),
+            Some((handle, true)) => {
+                seen.receiver = Some((channel, handle));
+                seen.receivers += 1;
+            }
             None => {}
         },
         Some((channel, DETACH, fields)) => {

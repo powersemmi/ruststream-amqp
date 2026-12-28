@@ -35,7 +35,7 @@ The pricing service answers questions about prices, and the orders service asks 
 </Tabs>
 
 A request arrives at a [responder](../components/request-reply/responders.md) with its reply address in the `reply-to` header, and `ctx.headers().reply_to()` reads it.
-`quote` publishes the price through its `Answers` slot with `to(reply_to)`, because the address is new for every request.
+`quote` publishes the price through its `Answers` slot with `to(reply_to)`, because only the request names the address.
 `Price` therefore declares no address of its own.
 The answer carries the request's `correlation-id` in the type the requester wrote it, read by `Ctx<ReplyCorrelation>` and set with `.correlation_id(..)`, and the requester takes only an answer whose id matches.
 An item without a price gets no answer, and the requester's timeout ends the wait.
@@ -67,14 +67,15 @@ Each replica of the pricing service is one more consumer of it, and each request
 `price_order` reads orders and asks for each price on `prices.quote`.
 The `Pricing` slot is bounded `Out<impl RequestReply, _>`: the body says it needs request-reply and names no broker.
 The app pairs the slot with the plain `Publish` policy, whose publisher, [`AmqpPublisher`](../components/publishing/index.md), carries request-reply.
-[`request`](../components/request-reply/index.md) attaches a dynamic receiver link, so the broker creates a private reply address for this one request.
+[`request`](../components/request-reply/index.md) names a private reply address in `reply-to`, one for all requests of the connection, kept until shutdown.
 It publishes the question with `reply-to` and `correlation-id` set and resolves with the first matching answer.
-ActiveMQ Artemis backs a dynamic link with a temporary queue.
+ActiveMQ Artemis and RabbitMQ back that address with a temporary queue.
+RabbitMQ gives one from 4.1 on, to a user with the right to create queues.
+RabbitMQ 4.0 gives none, and a request returns `AmqpError::Attach`.
 The question is a raw message, so the body encodes it and decodes the answer itself, here with `serde_json`.
 The order's reply, `Priced`, goes out once the price is known.
 
 A request nobody answers fails after its timeout, two seconds here, with [`AmqpError::RequestTimeout`](../components/broker/errors.md).
-The reply link is detached either way.
 [`retry_after`](../components/settlement/retry-after.md) then brings the order back after 30 seconds, and it asks again.
 The delayed copy waits in the memory of the process, so a crash during the pause loses the retry.
 The rejected original stays where the broker puts it, on ActiveMQ Artemis in `DLQ` by default.

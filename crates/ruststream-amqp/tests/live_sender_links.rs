@@ -1,7 +1,7 @@
 //! What a long-running responder holds on the broker, gated behind `AMQP_TEST_URL`.
 //!
-//! Every request names a private reply address of its own, so a publisher that kept one link per
-//! address for as long as it lives would hold one more open link for every request it answered.
+//! Every requester names a private reply address of its own, so a publisher that kept one link per
+//! address for as long as it lives would hold one more open link for every requester it answered.
 //! The links are counted by the server, through `ActiveMQ` Artemis management over `AMQP`.
 
 use std::collections::HashSet;
@@ -198,13 +198,19 @@ async fn a_responder_does_not_keep_a_link_per_reply_address() {
         .expect("the steady address takes a publish");
     let answering = tokio::spawn(answer(subscriber, answers));
 
+    // An address of its own for every answer, as from that many requesters.
     let requester = connect(&url, "requester").await;
     let publisher = requester.publisher();
-    for _ in 0..REQUESTS {
+    for n in 0..REQUESTS {
+        let mut headers = HeaderMap::new();
+        headers.insert("reply-to", format!("{requests}.reply.{n}"));
         publisher
-            .request(OutgoingMessage::new(&requests, b"ping".as_slice()), WAIT)
+            .publish(
+                OutgoingMessage::new(&requests, b"ping".as_slice()).with_headers(headers),
+                None,
+            )
             .await
-            .expect("the responder answers");
+            .expect("the request is accepted");
     }
     let (answers, reply_addresses) = answering.await.expect("the responder finishes");
     assert_eq!(
@@ -285,7 +291,7 @@ async fn evicting_a_link_the_broker_closed_spares_the_link_that_took_its_handle(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reply_link_the_broker_closed_spares_the_link_that_took_its_handle() {
+async fn a_reply_link_the_broker_closed_spares_the_publisher_links() {
     let Some(url) = live::url("AMQP_TEST_URL") else {
         return;
     };
@@ -306,15 +312,15 @@ async fn a_reply_link_the_broker_closed_spares_the_link_that_took_its_handle() {
     proxy.thaw();
     proxy.detach_receiver_from_the_broker_side();
     answered(proxy.client_answered_the_detach()).await;
-    // The client gives the freed handle to the next link.
+    // The publishers attach their next link while the reply link is closing.
     publish(&publisher, &healthy)
         .await
         .expect("publish succeeds");
 
-    let expired = answered(request).await.expect("the request task ends");
+    let failed = answered(request).await.expect("the request task ends");
     assert!(
-        matches!(expired, Err(AmqpError::RequestTimeout)),
-        "{expired:?}"
+        matches!(failed, Err(AmqpError::Receive { .. })),
+        "{failed:?}"
     );
 
     publish(&publisher, &healthy)
@@ -330,7 +336,7 @@ async fn a_reply_link_the_broker_closed_spares_the_link_that_took_its_handle() {
 
 /// The detach is behind a reply the client cannot decode, which leaves the link attached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_reply_link_closed_behind_an_undecodable_reply_spares_the_link_that_took_its_handle() {
+async fn a_reply_link_closed_behind_an_undecodable_reply_spares_the_publisher_links() {
     let Some(url) = live::url("AMQP_TEST_URL") else {
         return;
     };
@@ -374,15 +380,15 @@ async fn a_reply_link_closed_behind_an_undecodable_reply_spares_the_link_that_to
     answered(proxy.broker_transferred()).await;
     proxy.detach_receiver_from_the_broker_side();
     answered(proxy.client_answered_the_detach()).await;
-    // The client gives the freed handle to the next link.
+    // The publishers attach their next link while the reply link is closing.
     publish(&publisher, &healthy)
         .await
         .expect("publish succeeds");
 
-    let expired = answered(request).await.expect("the request task ends");
+    let failed = answered(request).await.expect("the request task ends");
     assert!(
-        matches!(expired, Err(AmqpError::RequestTimeout)),
-        "{expired:?}"
+        matches!(failed, Err(AmqpError::Receive { .. })),
+        "{failed:?}"
     );
 
     publish(&publisher, &healthy)

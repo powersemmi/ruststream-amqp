@@ -30,7 +30,8 @@ git clone https://github.com/powersemmi/ruststream-amqp.git
   `rustup toolchain install 1.95` builds against it with
   `cargo +1.95 check --workspace --all-features`.
 - **just**, which runs every recipe below.
-- **Docker** with Compose, for the ActiveMQ Artemis stand the live suite and the benchmarks run against.
+- **Docker** with Compose, for the stand: ActiveMQ Artemis, which the live suite and the benchmarks
+  run against, and RabbitMQ 4.1 and 4.4, which the request-reply tests run against too.
 - Per task:
 
 | Task | Tool | Install |
@@ -46,12 +47,12 @@ git clone https://github.com/powersemmi/ruststream-amqp.git
 ```bash
 just check          # rustfmt, clippy, cargo check with all features and with none
 just test           # the in-process suite
-just test-brokers   # the live suite against ActiveMQ Artemis
+just test-brokers   # the live suite against ActiveMQ Artemis and RabbitMQ
 just ci             # check and test, plus codespell, cargo deny and zizmor
 ```
 
 `just test` runs the suite in process; the live tests skip themselves there. `just test-brokers`
-starts the Compose stand, runs the whole suite against Artemis with the live tests required, and
+starts the Compose stand, runs the whole suite against it with the live tests required, and
 stops the stand.
 
 `just bench` measures what this crate and the framework's runtime cost over the raw `fe2o3-amqp`
@@ -78,7 +79,13 @@ with the core patched in, and stop the stand:
 
 ```bash
 just brokers-up
-AMQP_TEST_URL=amqp://artemis:artemis@127.0.0.1:5672 RUSTSTREAM_REQUIRE_LIVE=1 \
+AMQP_TEST_URL=amqp://artemis:artemis@127.0.0.1:5672 \
+AMQP_TEST_RABBITMQ_41_URL=amqp://rabbit:rabbit@127.0.0.1:5681 \
+AMQP_TEST_RABBITMQ_URL=amqp://rabbit:rabbit@127.0.0.1:5682 \
+AMQP_TEST_TLS_URL=amqps://localhost:5671 \
+AMQP_TEST_TLS_PLAIN_URL=amqps://artemis:artemis@localhost:5673 \
+AMQP_TEST_TLS_DIR="$PWD/.stand-tls" \
+RUSTSTREAM_REQUIRE_LIVE=1 \
     cargo test --workspace --all-features \
     --config "patch.crates-io.ruststream.path='../ruststream/crates/ruststream'" -- --test-threads=1
 just brokers-down

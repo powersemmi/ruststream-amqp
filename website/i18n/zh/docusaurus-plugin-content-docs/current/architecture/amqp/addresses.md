@@ -42,6 +42,7 @@ topic 订阅保留规范规定的 terminus 默认值：不持久，随会话一�
 
 `raw` 地址原样到达 Broker，由 Broker 自己的配置决定它是什么。其他 Broker 用各自的方式为节点编址：[RabbitMQ 4](https://www.rabbitmq.com/docs/amqp) 把队列写作 `/queues/orders`，把交换器写作 `/exchanges/events/key`，而且队列必须事先存在。[Azure Service Bus](https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-amqp-protocol-guide) 用名称指明队列，把主题订阅写作 `events/subscriptions/billing`。
 
-接收者可以请求一个动态源，而不是指定源。这时由 Broker 创建一个节点（Artemis 创建临时队列），并在对 attach 的应答中返回它的地址。[`request`](../../components/request-reply/index.md) 为每次请求附加一个这样的接收者，把地址放进 `reply-to` 发出，应答到达或超时之后再分离这个接收者。
+接收者可以请求一个动态源，而不是指定源。这时由 Broker 创建一个节点（Artemis 创建临时队列），并在对 attach 的应答中返回它的地址。同一连接的所有请求共用一个这样的接收者（[请求-响应](../../components/request-reply/index.md)）。
+每个请求在 `reply-to` 中发送它的地址，答复按 `correlation-id` 区分，接收者一直保持附加到服务关闭。
 
 terminus 的字段来自规范（[消息传递，第 3.5 节](http://docs.oasis-open.org/amqp/core/v1.0/os/amqp-core-messaging-v1.0-os.html)），地址模型来自 Artemis（[AMQP](https://artemis.apache.org/components/artemis/documentation/latest/amqp.html)、[地址模型](https://artemis.apache.org/components/artemis/documentation/latest/address-model.html)）。

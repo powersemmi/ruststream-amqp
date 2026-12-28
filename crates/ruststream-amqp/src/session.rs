@@ -8,16 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use fe2o3_amqp::connection::ConnectionHandle;
-use fe2o3_amqp::link::{
-    DetachError, LinkStateError, ReceiverAttachError, SenderAttachError, SessionStopReason,
-};
+use fe2o3_amqp::link::{DetachError, LinkStateError, SenderAttachError, SessionStopReason};
 use fe2o3_amqp::session::{BeginError, Error as SessionError, SessionHandle};
 #[cfg(feature = "transaction")]
 use fe2o3_amqp::transaction::Controller;
 use fe2o3_amqp::{Receiver, Sender, Session};
 #[cfg(feature = "transaction")]
 use fe2o3_amqp_types::definitions::SenderSettleMode;
-use fe2o3_amqp_types::messaging::{Body, Source};
+use fe2o3_amqp_types::messaging::Body;
 use fe2o3_amqp_types::primitives::Value;
 #[cfg(feature = "transaction")]
 use fe2o3_amqp_types::transaction::Coordinator;
@@ -64,10 +62,6 @@ enum Request {
         address: String,
         reply: Reply<(Sender, Watch), SenderAttachError>,
     },
-    ReplyReceiver {
-        name: String,
-        reply: Reply<Receiver, ReceiverAttachError>,
-    },
     #[cfg(feature = "transaction")]
     Controller {
         name: String,
@@ -83,7 +77,6 @@ impl Request {
     fn is_abandoned(&self) -> bool {
         match self {
             Self::Sender { reply, .. } => reply.is_closed(),
-            Self::ReplyReceiver { reply, .. } => reply.is_closed(),
             #[cfg(feature = "transaction")]
             Self::Controller { reply, .. } => reply.is_closed(),
             Self::End { .. } => false,
@@ -95,9 +88,6 @@ impl Request {
         match self {
             Self::Sender { reply, .. } => {
                 drop(reply.send(Err(SenderAttachError::SessionStopped(why))));
-            }
-            Self::ReplyReceiver { reply, .. } => {
-                drop(reply.send(Err(ReceiverAttachError::SessionStopped(why))));
             }
             #[cfg(feature = "transaction")]
             Self::Controller { reply, .. } => {
@@ -115,11 +105,9 @@ const QUEUED_REPLIES: usize = 256;
 /// Detaches a reply link, having first read what is queued on it.
 ///
 /// A detach of the broker's is among that, and has to be applied before ours is sent: the client
-/// would otherwise detach under a handle the session may have given to another link (the window
-/// that stays is the one [`close_sender`] names). The client has no way to ask a receiver for the
-/// detach alone, so the deliveries ahead of it are read, accepted and handed to nobody: the
-/// request they answer is over. Dropping the receiver instead ends the session when deliveries are
-/// on their way.
+/// would otherwise detach a link the broker has already closed (the window that stays is the one
+/// [`close_sender`] names). The client has no way to ask a receiver for the detach alone, so the
+/// deliveries ahead of it are read, accepted and handed to nobody: nothing waits for them.
 pub(crate) async fn detach_receiver(mut receiver: Receiver) -> Result<(), DetachError> {
     for _ in 0..QUEUED_REPLIES {
         // Unconstrained for the reason `close_sender` gives.
@@ -180,18 +168,6 @@ impl SharedSession {
         .unwrap_or(Err(SenderAttachError::SessionStopped(
             SessionStopReason::Ended,
         )))
-    }
-
-    /// Attaches a receiver whose source the broker names.
-    pub(crate) async fn attach_reply_receiver(
-        &self,
-        name: String,
-    ) -> Result<Receiver, ReceiverAttachError> {
-        self.ask(|reply| Request::ReplyReceiver { name, reply })
-            .await
-            .unwrap_or(Err(ReceiverAttachError::SessionStopped(
-                SessionStopReason::Ended,
-            )))
     }
 
     /// Attaches a transaction control link.
@@ -368,19 +344,6 @@ impl Owner {
                     drop(tokio::spawn(close_sender(sender)));
                 }
             }
-            Request::ReplyReceiver { name, reply } => {
-                let attached = Receiver::builder()
-                    .name(name)
-                    .source(Source::builder().dynamic(true).build())
-                    .auto_accept(true)
-                    .attach(&mut self.session)
-                    .await;
-                let stopped = matches!(attached, Err(ReceiverAttachError::SessionStopped(_)));
-                self.after_attach(stopped).await;
-                if let Err(Ok(receiver)) = reply.send(attached) {
-                    drop(tokio::spawn(detach_receiver(receiver)));
-                }
-            }
             #[cfg(feature = "transaction")]
             Request::Controller { name, reply } => {
                 // The control link is attached with snd-settle-mode Mixed rather than through
@@ -429,7 +392,7 @@ impl Owner {
 /// Why the session ended. The client reports a session that ended with its connection as a clean
 /// end, and keeps the reason for what is asked of the session afterwards, so it is asked for a
 /// link: the request never leaves the process.
-async fn stop_reason(
+pub(crate) async fn stop_reason(
     session: &mut SessionHandle<()>,
     outcome: Result<(), SessionError>,
 ) -> SessionStopReason {

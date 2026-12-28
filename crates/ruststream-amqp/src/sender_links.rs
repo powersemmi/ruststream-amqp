@@ -21,8 +21,8 @@ use crate::session::{Ended, Watch, reason};
 
 /// How many sender links stay attached for later publishes.
 // Why bounded, and why this low: a server limits the links of a session (`RabbitMQ` allows 256 by
-// default), and the shared session also carries the reply receivers and the transaction control
-// links. A service that publishes to more steady addresses than this still works, it re-attaches.
+// default), and the shared session also carries the transaction control links. A service that
+// publishes to more steady addresses than this still works, it re-attaches.
 const MAX_SENDER_LINKS: usize = 128;
 
 /// Why a send on a link failed.
