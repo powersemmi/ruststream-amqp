@@ -43,7 +43,8 @@ authenticates the service with PLAIN, ANONYMOUS or EXTERNAL, and the two contain
 
 A session is a pair of channels inside the connection, each with a window that bounds the
 transfers in flight on it. The crate begins one session that every publisher of the connection
-shares, and one more for each subscription. A slow subscription fills its own window, never the
+shares, one more for each subscription, and one for the
+[replies](../../components/request-reply/index.md) once the service makes a request. A slow subscription fills its own window, never the
 publishers' one or another subscription's.
 
 A link is named and carries messages in one direction. A sender link goes from the service to a

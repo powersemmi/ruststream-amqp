@@ -41,8 +41,9 @@ A row is one consumer reading one queue address, a small body and a single broke
 a delivery costs inside this crate, not what the broker can carry.
 
 The comparison measures the consuming side only. What a publish costs on the service's thread is
-the reply row of the code chart. Throughput of publishing is bounded by the broker's round trip,
-because a publish waits for its disposition, as [Path](../path.md) draws.
+the reply row of the code chart. A handler that awaits each publish before the next is bounded
+by the broker's round trip, because a publish waits for its disposition. Publishes made at once
+overlap, as [Path](../path.md) draws.
 
 The numbers are a snapshot of one machine on one day, with the build recorded beside them. They are
 measured again by hand, on a machine given to the run alone: the differences they show are smaller
