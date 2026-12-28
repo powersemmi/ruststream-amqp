@@ -13,12 +13,14 @@ use fe2o3_amqp::link::delivery::DeliveryInfo;
 use fe2o3_amqp_types::messaging::{
     ApplicationProperties, Body, Data, Message, MessageId, Properties,
 };
-use fe2o3_amqp_types::primitives::{Binary, SimpleValue, Symbol, Value};
+use fe2o3_amqp_types::primitives::{Binary, SimpleValue, Symbol, Uuid as AmqpUuid, Value};
 use ruststream::runtime::RETRY_COUNT_HEADER;
 use ruststream::{
     AckError, HeaderMap, IncomingMessage, OutgoingFor, Partitioned, PublishMessageError, Settle,
     Str, Take,
 };
+use uuid::Uuid;
+use uuid::fmt::Hyphenated;
 
 use crate::error::AmqpError;
 #[cfg(feature = "testing")]
@@ -32,6 +34,59 @@ use crate::settle::{SettleKind, SettleLine};
 /// their headers.
 pub const PARTITION_KEY_HEADER: &str = "partition-key";
 
+/// The header that keeps the types of a delivery's ids inside the process: the runtime builds a
+/// retry or dead-letter copy from the headers alone and publishes it with no options. It never
+/// goes out, and an application property of this name from the wire is not read.
+const ID_TYPES_HEADER: &str = "ruststream-amqp-id-types";
+
+/// Every value of [`ID_TYPES_HEADER`]: the `correlation-id` type, then the `message-id` one. A
+/// static text per combination, so a delivery formats and allocates nothing for it.
+const ID_TYPES: [[&str; 4]; 4] = [
+    ["--", "-n", "-u", "-x"],
+    ["n-", "nn", "nu", "nx"],
+    ["u-", "un", "uu", "ux"],
+    ["x-", "xn", "xu", "xx"],
+];
+
+/// The column of [`ID_TYPES`] for an id: zero where the header text already gives its type back,
+/// which covers a string and binary that is not UTF-8.
+fn id_type(id: Option<&MessageId>) -> usize {
+    match id {
+        Some(MessageId::Ulong(_)) => 1,
+        Some(MessageId::Uuid(_)) => 2,
+        Some(MessageId::Binary(bytes)) if std::str::from_utf8(bytes).is_ok() => 3,
+        _ => 0,
+    }
+}
+
+/// Gives an id built from header text the type `code` names. Text that no longer reads as that
+/// type, such as another id a handler wrote, stays a string.
+fn restore_type(id: &mut Option<MessageId>, code: u8) {
+    let Some(MessageId::String(text)) = id else {
+        return;
+    };
+    let typed = match code {
+        // Only the decimal digits a number reads as: `007` is an id of its own.
+        b'n' => text
+            .parse::<u64>()
+            .ok()
+            .filter(|n| n.to_string() == *text)
+            .map(MessageId::Ulong),
+        // The hyphenated form alone is what a UUID reads as.
+        b'u' if text.len() == Hyphenated::LENGTH => Uuid::try_parse(text)
+            .ok()
+            .map(|uuid| MessageId::Uuid(AmqpUuid::from(uuid.into_bytes()))),
+        b'x' => {
+            let bytes = std::mem::take(text).into_bytes();
+            Some(MessageId::Binary(Binary::from(bytes)))
+        }
+        _ => None,
+    };
+    if let Some(typed) = typed {
+        *id = Some(typed);
+    }
+}
+
 /// A message delivered by an [`AmqpSubscriber`](crate::AmqpSubscriber).
 ///
 /// `ack` maps to the `accept` disposition, `nack(requeue = true)` to `modified` with
@@ -39,6 +94,10 @@ pub const PARTITION_KEY_HEADER: &str = "partition-key";
 /// `nack(requeue = false)` to `reject` (terminal; the broker's dead-letter policy applies).
 /// Deliveries received on an at-most-once subscription are already settled, so `ack`/`nack`
 /// report [`AckError::Unsupported`] instead of pretending.
+///
+/// The headers hold a `correlation-id` and a `message-id` as text or bytes. A delivery whose ids
+/// are numbers, UUIDs or binary that reads as text has one further header of the crate's own,
+/// which keeps their types for a copy of the headers and is never sent.
 pub struct AmqpMessage {
     payload: Bytes,
     headers: HeaderMap,
@@ -340,6 +399,7 @@ pub(crate) fn build_message(
     let mut properties = Properties::default();
     let mut has_properties = false;
     let mut application: Option<ApplicationProperties> = None;
+    let mut id_types = None;
 
     for (name, value) in headers.iter() {
         let refuse = |reason| AmqpError::UnsupportedHeader {
@@ -376,6 +436,7 @@ pub(crate) fn build_message(
                 properties.group_id = Some(text()?);
                 has_properties = true;
             }
+            ID_TYPES_HEADER => id_types = Some(value),
             other => {
                 let simple = std::str::from_utf8(value).map_or_else(
                     |_| SimpleValue::Binary(Binary::from(value.to_vec())),
@@ -388,6 +449,10 @@ pub(crate) fn build_message(
         }
     }
 
+    if let Some(&[correlation_type, message_type]) = id_types {
+        restore_type(&mut properties.correlation_id, correlation_type);
+        restore_type(&mut properties.message_id, message_type);
+    }
     if let Some(id) = correlation {
         properties.correlation_id = Some(id.to_message_id());
         has_properties = true;
@@ -436,9 +501,21 @@ pub(crate) fn headers_from_amqp<B>(message: &Message<B>) -> HeaderMap {
         if let Some(group_id) = &properties.group_id {
             headers.insert(Str::from_static(PARTITION_KEY_HEADER), group_id.clone());
         }
+        let correlation_type = id_type(properties.correlation_id.as_ref());
+        let message_type = id_type(properties.message_id.as_ref());
+        if correlation_type != 0 || message_type != 0 {
+            headers.insert(
+                Str::from_static(ID_TYPES_HEADER),
+                Bytes::from_static(ID_TYPES[correlation_type][message_type].as_bytes()),
+            );
+        }
     }
     if let Some(application) = &message.application_properties {
         for (name, value) in application.iter() {
+            // The header map lowercases names, so the reserved one is matched in any case.
+            if name.eq_ignore_ascii_case(ID_TYPES_HEADER) {
+                continue;
+            }
             if let Some(bytes) = simple_value_bytes(name, value) {
                 headers.insert(name.clone(), bytes);
             }
@@ -875,5 +952,125 @@ mod tests {
             payload_from_body(body, "a"),
             Err(AmqpError::UnsupportedBody { .. })
         ));
+    }
+
+    /// The mark the reading side adds for typed ids, written out as a peer would have to write it.
+    const MARK: &str = "ruststream-amqp-id-types";
+
+    fn delivered_ids(correlation: Option<MessageId>, message: Option<MessageId>) -> HeaderMap {
+        let message = Message::builder()
+            .properties(Properties {
+                correlation_id: correlation,
+                message_id: message,
+                ..Properties::default()
+            })
+            .data(Binary::from(Vec::new()))
+            .build();
+        headers_from_amqp(&message)
+    }
+
+    fn built(headers: &HeaderMap, correlation: Option<&AmqpId>) -> Message<Data> {
+        build_message("orders", headers, Vec::new(), correlation).expect("the headers fit")
+    }
+
+    fn typed_ids() -> [MessageId; 4] {
+        [
+            MessageId::Ulong(7),
+            MessageId::Uuid(Uuid::from([0x5e; 16])),
+            MessageId::Binary(Binary::from(b"text bytes".to_vec())),
+            MessageId::Binary(Binary::from(NOT_UTF8.to_vec())),
+        ]
+    }
+
+    /// A retry copy is built from a clone of the headers the delivery showed, so the types of the
+    /// ids have to survive that round trip, and the copy gains no id the delivery did not have.
+    #[test]
+    fn a_copy_keeps_the_type_of_each_id_and_gains_none() {
+        let text = MessageId::String("as-text".to_owned());
+        for id in typed_ids().into_iter().chain([text]) {
+            for (correlation, message) in [
+                (Some(id.clone()), None),
+                (None, Some(id.clone())),
+                (Some(id.clone()), Some(MessageId::Ulong(1))),
+                (Some(MessageId::Uuid(Uuid::from([1; 16]))), Some(id.clone())),
+            ] {
+                let headers = delivered_ids(correlation.clone(), message.clone());
+                let copy = built(&headers, None);
+                let properties = copy.properties.expect("properties set");
+                assert_eq!(properties.correlation_id, correlation, "{id:?}");
+                assert_eq!(properties.message_id, message, "{id:?}");
+                assert!(
+                    copy.application_properties.is_none(),
+                    "{id:?}: nothing of the crate's own goes out"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn string_ids_add_no_header_of_the_crate() {
+        let text = MessageId::String("as-text".to_owned());
+        let not_text = MessageId::Binary(Binary::from(NOT_UTF8.to_vec()));
+        for id in [text, not_text] {
+            assert_eq!(delivered_ids(Some(id), None).len(), 1);
+        }
+        assert_eq!(delivered_ids(None, None).len(), 0);
+    }
+
+    #[test]
+    fn a_mark_from_the_wire_is_dropped() {
+        for name in [MARK.to_owned(), MARK.to_ascii_uppercase()] {
+            let mut application = ApplicationProperties::default();
+            application.insert(name, SimpleValue::String("nn".into()));
+            let message = Message::builder()
+                .properties(Properties {
+                    correlation_id: Some(MessageId::String("12".into())),
+                    ..Properties::default()
+                })
+                .application_properties(application)
+                .data(Binary::from(Vec::new()))
+                .build();
+            let headers = headers_from_amqp(&message);
+            assert!(
+                headers.get(MARK).is_none(),
+                "another service steers no types"
+            );
+            assert_eq!(
+                built(&headers, None)
+                    .properties
+                    .expect("set")
+                    .correlation_id,
+                Some(MessageId::String("12".into()))
+            );
+        }
+    }
+
+    /// A handler that writes another id over a typed one gets what it wrote.
+    #[test]
+    fn an_id_that_no_longer_parses_goes_out_as_text() {
+        for id in [MessageId::Ulong(7), MessageId::Uuid(Uuid::from([2; 16]))] {
+            for written in ["another", "007", "+7"] {
+                let mut headers = delivered_ids(Some(id.clone()), Some(id.clone()));
+                headers.insert("correlation-id", written);
+                headers.insert("message-id", written);
+                let properties = built(&headers, None).properties.expect("set");
+                let text = Some(MessageId::String(written.to_owned()));
+                assert_eq!(properties.correlation_id, text, "{written}");
+                assert_eq!(properties.message_id, text, "{written}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_typed_option_of_a_publish_wins_over_the_kept_type() {
+        let headers = delivered_ids(Some(MessageId::Ulong(7)), Some(MessageId::Ulong(8)));
+        let properties = built(&headers, Some(&AmqpId::String("chosen".into())))
+            .properties
+            .expect("set");
+        assert_eq!(
+            properties.correlation_id,
+            Some(MessageId::String("chosen".into()))
+        );
+        assert_eq!(properties.message_id, Some(MessageId::Ulong(8)));
     }
 }

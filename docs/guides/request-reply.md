@@ -42,7 +42,7 @@ An item without a price gets no answer, and the requester's timeout ends the wai
 
 A requester that has gone takes its reply address with it.
 Where the broker has no such address, `quote` drops the request, since sending again meets the same answer.
-Any other failed answer is retried, five deliveries at most, and `.out_retry(Publish).transform(Correlate)` keeps the correlation id in the requester's type on each attempt.
+Any other failed answer is retried, five deliveries at most, and each copy keeps the correlation id in the requester's type.
 
 The responder reads the queue `prices.quote`.
 Each replica of the pricing service is one more consumer of it, and each request goes to one of them.

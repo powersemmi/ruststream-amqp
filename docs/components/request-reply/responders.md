@@ -26,7 +26,7 @@ A message without `reply-to` is no request; the example drops it, which rejects 
 
 A requester that has gone takes its reply address with it.
 Where the broker reports [no such address](../broker/errors.md), sending again meets the same answer, so the example drops the request.
-Any other failed reply is retried, five deliveries at most, and `.out_retry(Publish).transform(Correlate)` on the mount keeps the correlation id in the requester's type on each attempt.
+Any other failed reply is retried, five deliveries at most.
 With the defaults of its container image, ActiveMQ Artemis creates the address of a gone requester again and accepts the reply, and nobody reads it.
 The address stays, because `auto-create-addresses` is on and `auto-delete-addresses` is off in the image's `broker.xml`.
 

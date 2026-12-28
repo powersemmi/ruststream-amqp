@@ -28,6 +28,8 @@ fe2o3-amqp-types = "0.18"
 # The client's own encoder: a described value a peer puts in `application-properties` has no text
 # form, and its `AMQP` encoding is the one byte form that keeps it whole.
 serde_amqp = "0.18"
+# Reads back the text a UUID id travels as in a header; the client has no parser of its own.
+uuid = { version = "1", default-features = false }
 bytes = "1.2"
 futures = "0.3"
 # A one-shot channel whose receiver recycles its sender without allocating: the answer slot a

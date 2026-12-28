@@ -202,8 +202,6 @@ impl AmqpError {
     ///             b.include(respond)
     ///                 .max_attempts(nonzero!(5u32))
     ///                 .out(DefaultSlot, Publish)
-    ///                 .out_retry(Publish)
-    ///                 .transform(Correlate)
     ///         },
     ///     )
     /// }

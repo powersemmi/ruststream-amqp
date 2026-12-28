@@ -114,9 +114,6 @@ impl ContextField for ReplyCorrelation {
 /// The correlation comes from [`AmqpContext`], which reaches the position when the handler reads
 /// that context (any `Ctx<..>` key of this crate).
 ///
-/// It also mounts on `out_retry`, where it keeps the type of the id on a retry copy and on the dead
-/// letter.
-///
 /// # Examples
 ///
 /// ```

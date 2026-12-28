@@ -43,7 +43,7 @@ import TabItem from '@theme/TabItem';
 
 请求方离开时，它的回复地址也随之消失。
 如果 Broker 上没有这个地址，`quote` 就丢弃请求，因为再次发送结果相同。
-其他发送失败的答复会重试，最多投递五次；`.out_retry(Publish).transform(Correlate)` 让每次尝试中的关联 id 保持请求方写入时的类型。
+其他发送失败的答复会重试，最多投递五次；每个副本中的关联 id 都保持请求方写入时的类型。
 
 应答方读取队列 `prices.quote`。
 定价服务的每个副本都是它的又一个消费者，每个请求只交给其中一个。

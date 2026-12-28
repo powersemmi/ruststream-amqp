@@ -156,13 +156,11 @@ fn app() -> impl App {
     RustStream::new(AppInfo::new("orders", "0.1.0")).with_broker(
         AmqpBroker::new("amqp://artemis:artemis@localhost:5672"),
         |b| {
-            // A failed answer is retried as a copy of the question, five deliveries at most.
-            // `Correlate` keeps the correlation id in the requester's type on the copy.
+            // A failed answer is retried as a copy of the question, five deliveries at most,
+            // and the copy keeps its ids in their types.
             b.include(quote)
                 .max_attempts(nonzero!(5u32))
                 .out(Answers, Publish)
-                .out_retry(Publish)
-                .transform(Correlate)
                 // Ten attempts ride out about five minutes without a pricing service.
                 .include(price_order)
                 .max_attempts(nonzero!(10u32))

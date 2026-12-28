@@ -139,13 +139,11 @@ fn app() -> impl App {
                 tracing::info!(%greeting, "the greeter is up");
                 Ok(())
             })
-            // A failed reply is retried as a copy of the request, five deliveries at most.
-            // `Correlate` keeps the correlation id in the requester's type on the copy.
+            // A failed reply is retried as a copy of the request, five deliveries at most,
+            // and the copy keeps its ids in their types.
             .include(greet.build())
             .max_attempts(nonzero!(5u32))
             .out(DefaultSlot, Publish)
-            .out_retry(Publish)
-            .transform(Correlate)
             .include(welcome.build())
             .out(DefaultSlot, Publish)
         },

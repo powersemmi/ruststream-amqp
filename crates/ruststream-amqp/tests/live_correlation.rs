@@ -12,12 +12,15 @@ use fe2o3_amqp::{Connection, Receiver, Sender, Session};
 use fe2o3_amqp_types::messaging::Body;
 use fe2o3_amqp_types::messaging::{Message, MessageId, Properties};
 use fe2o3_amqp_types::primitives::{Binary, Uuid, Value};
+use ruststream::runtime::RETRY_COUNT_HEADER;
+use ruststream::testing::{Outcome, TestApp};
 use ruststream_amqp::prelude::*;
 use serde::Serialize;
 
 use crate::live;
 
 const RECV_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_DELAY: Duration = Duration::from_millis(100);
 
 const UUID: [u8; 16] = [
     0x5e, 0x1f, 0x3a, 0x77, 0, 1, 0x40, 2, 0x80, 3, 4, 5, 6, 7, 8, 9,
@@ -45,8 +48,8 @@ fn retried() -> String {
     format!("it.correlation.retried.{}", std::process::id())
 }
 
-fn retried_replies() -> String {
-    format!("it.correlation.retried.replies.{}", std::process::id())
+fn retried_seen() -> String {
+    format!("it.correlation.retried.seen.{}", std::process::id())
 }
 
 fn retried_dead() -> String {
@@ -230,38 +233,73 @@ async fn a_reply_carries_the_correlation_in_the_type_the_requester_wrote() {
     app.shutdown().await.expect("the service shuts down");
 }
 
-/// A responder that answers every attempt and asks for another, so each delivery the runtime
-/// makes of one request shows the correlation it carries.
+/// Passes on what every attempt was delivered with, then asks for another: at once, or after a
+/// delay where the body says `later`. It reads no context of the broker's.
 #[subscriber(AmqpAddress::queue(retried()))]
-async fn answer_and_retry(
+async fn forward_and_retry(
     body: &Body_<'_>,
-    Ctx(correlation): Ctx<ReplyCorrelation>,
-    Out(out): Out<impl Publisher<Options = AmqpPublishOptions>>,
+    ctx: &mut Context<'_>,
+    Out(out): Out<impl Publisher>,
 ) -> HandlerOutcome {
-    let answer = Answer(body.0.to_vec());
+    let seen = Answer(body.0.to_vec());
     let sent = out
-        .message(&answer)
-        .to(retried_replies())
-        .correlation_id(correlation)
+        .message(&seen)
+        .to(retried_seen())
+        .with_headers(ctx.headers().clone())
         .publish()
         .await;
     if sent.is_err() {
         return HandlerOutcome::drop();
     }
-    HandlerOutcome::retry()
+    if body.0.starts_with(b"later") {
+        HandlerOutcome::retry_after(RETRY_DELAY)
+    } else {
+        HandlerOutcome::retry()
+    }
+}
+
+/// The next message on `receiver`, accepted: its body, both ids, and the names of its
+/// application properties.
+async fn next_ids(
+    receiver: &mut Receiver,
+) -> (Vec<u8>, Option<MessageId>, Option<MessageId>, Vec<String>) {
+    let delivery = tokio::time::timeout(RECV_TIMEOUT, receiver.recv::<Body<Value>>())
+        .await
+        .expect("the message arrives")
+        .expect("the message is received");
+    receiver.accept(&delivery).await.expect("the peer accepts");
+    let message = delivery.into_message();
+    let properties = message.properties.unwrap_or_default();
+    let added = message
+        .application_properties
+        .iter()
+        .flat_map(|application| application.keys().cloned())
+        .filter(|name| name != RETRY_COUNT_HEADER)
+        .collect();
+    let payload = match message.body {
+        Body::Data(batch) => batch
+            .into_iter()
+            .flat_map(|data| data.0.into_vec())
+            .collect(),
+        other => panic!("a data body, got {other:?}"),
+    };
+    (
+        payload,
+        properties.correlation_id,
+        properties.message_id,
+        added,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_retry_copy_and_its_dead_letter_keep_the_type_of_the_correlation_id() {
+async fn a_retry_copy_and_its_dead_letter_keep_the_types_of_the_ids() {
     let Some(url) = test_url() else { return };
     let app = RustStream::new(AppInfo::new("correlation-retry", "0.1.0"))
         .with_broker(AmqpBroker::new(url.clone()), |b| {
-            b.include(answer_and_retry)
+            b.include(forward_and_retry)
                 .max_attempts(nonzero!(2u32))
                 .dead_letter(retried_dead())
                 .out(DefaultSlot, Publish)
-                .out_retry(Publish)
-                .transform(Correlate)
         })
         .start()
         .await
@@ -278,44 +316,51 @@ async fn a_retry_copy_and_its_dead_letter_keep_the_type_of_the_correlation_id() 
     let mut to_requests = Sender::attach(&mut session, "peer-retried", retried())
         .await
         .expect("the request sender attaches");
-    let mut from_replies = Receiver::attach(&mut session, "peer-replies", retried_replies())
+    let mut from_seen = Receiver::attach(&mut session, "peer-seen", retried_seen())
         .await
-        .expect("the reply receiver attaches");
+        .expect("the receiver of the deliveries attaches");
     let mut from_dead = Receiver::attach(&mut session, "peer-dead", retried_dead())
         .await
         .expect("the dead letter receiver attaches");
 
-    // The request carries no `header` section, so the retry is the runtime's copy.
-    for (payload, id) in [
-        (b"uuid".as_slice(), MessageId::Uuid(Uuid::from(UUID))),
-        (b"ulong".as_slice(), MessageId::Ulong(42)),
-    ] {
-        let properties = Properties {
-            correlation_id: Some(id.clone()),
-            ..Properties::default()
-        };
-        send(&mut to_requests, properties, payload).await;
-        for attempt in ["first delivery", "retry copy"] {
-            let (_, correlation) = next_correlation(&mut from_replies).await;
-            assert_eq!(
-                correlation,
-                Some(id.clone()),
-                "the {attempt} of {payload:?}"
+    let ids = [
+        MessageId::Ulong(42),
+        MessageId::Uuid(Uuid::from(UUID)),
+        MessageId::Binary(Binary::from(b"text bytes".to_vec())),
+        MessageId::Binary(Binary::from(vec![0xff, 0x00, 0xfe])),
+    ];
+    let mut cases: Vec<_> = ids
+        .iter()
+        .map(|id| (Some(id.clone()), Some(id.clone())))
+        .collect();
+    cases.push((None, Some(MessageId::Ulong(7))));
+    // No request carries a `header` section, so each retry is the runtime's copy.
+    for (correlation, message) in cases {
+        for payload in [b"now".as_slice(), b"later"] {
+            let properties = Properties {
+                correlation_id: correlation.clone(),
+                message_id: message.clone(),
+                ..Properties::default()
+            };
+            send(&mut to_requests, properties, payload).await;
+            let expected = (
+                payload.to_vec(),
+                correlation.clone(),
+                message.clone(),
+                Vec::new(),
             );
+            for attempt in ["first delivery", "retry copy"] {
+                assert_eq!(next_ids(&mut from_seen).await, expected, "the {attempt}");
+            }
+            assert_eq!(next_ids(&mut from_dead).await, expected, "the dead letter");
         }
-        let (dead, correlation) = next_correlation(&mut from_dead).await;
-        assert_eq!(dead, payload);
-        assert_eq!(correlation, Some(id), "the dead letter of {payload:?}");
     }
 
     to_requests
         .close()
         .await
         .expect("the request sender closes");
-    from_replies
-        .close()
-        .await
-        .expect("the reply receiver closes");
+    from_seen.close().await.expect("the receiver closes");
     from_dead
         .close()
         .await
@@ -323,4 +368,73 @@ async fn a_retry_copy_and_its_dead_letter_keep_the_type_of_the_correlation_id() 
     session.end().await.expect("the peer's session ends");
     peer.close().await.expect("the peer's connection closes");
     app.shutdown().await.expect("the service shuts down");
+}
+
+/// Writes the message the retried subscription gets, with a number as its correlation id.
+#[subscriber(AmqpAddress::queue("correlation.in-process.seed"))]
+async fn seed_typed(
+    body: &Body_<'_>,
+    Out(out): Out<impl Publisher<Options = AmqpPublishOptions>>,
+) -> HandlerOutcome {
+    let sent = out
+        .message(&Answer(body.0.to_vec()))
+        .to("correlation.in-process.retried")
+        .correlation_id(AmqpId::Ulong(42))
+        .publish()
+        .await;
+    if sent.is_err() {
+        return HandlerOutcome::drop();
+    }
+    HandlerOutcome::ack()
+}
+
+#[subscriber(AmqpAddress::queue("correlation.in-process.retried"))]
+async fn retry_always(_body: &Body_<'_>) -> HandlerOutcome {
+    HandlerOutcome::retry()
+}
+
+/// Takes the dead letter only where its correlation is still the number.
+#[subscriber(AmqpAddress::queue("correlation.in-process.dead"))]
+async fn check_dead(_body: &Body_<'_>, Ctx(id): Ctx<ReplyCorrelation>) -> HandlerOutcome {
+    if id == Some(AmqpId::Ulong(42)) {
+        HandlerOutcome::ack()
+    } else {
+        HandlerOutcome::drop()
+    }
+}
+
+#[tokio::test]
+async fn a_dead_letter_keeps_the_type_of_the_correlation_id_in_process() {
+    let app = RustStream::new(AppInfo::new("correlation-retry", "0.1.0")).with_broker(
+        AmqpBroker::new("amqp://localhost:5672"),
+        |b| {
+            b.include(seed_typed)
+                .out(DefaultSlot, Publish)
+                .include(retry_always)
+                .max_attempts(nonzero!(2u32))
+                .dead_letter("correlation.in-process.dead")
+                .include(check_dead)
+        },
+    );
+    let tb = TestApp::start(app).await.expect("startup failed");
+
+    tb.broker::<AmqpBroker>()
+        .message(&Answer(b"order".to_vec()))
+        .to("correlation.in-process.seed")
+        .publish()
+        .await
+        .expect("publish failed");
+    tb.settle().await.expect("the run settles");
+
+    tb.broker::<AmqpBroker>()
+        .subscriber("correlation.in-process.retried")
+        .assert_called(2);
+    assert_eq!(
+        tb.broker::<AmqpBroker>()
+            .subscriber("correlation.in-process.dead")
+            .outcomes(),
+        [Outcome::Ack],
+        "the dead letter carries the number"
+    );
+    tb.shutdown().await.expect("shutdown failed");
 }
