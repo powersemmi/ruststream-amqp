@@ -5,6 +5,7 @@
 //! link of its own, so the workers that share a publisher each open one without colliding.
 
 use std::fmt;
+use std::future::ready;
 use std::sync::Arc;
 
 use fe2o3_amqp::transaction::TransactionPosting;
@@ -196,9 +197,12 @@ impl Transaction for AmqpTransaction {
         let txn = &live.txn;
         let ((), msg) = keep(txn.ensure_alive(address), msg)?;
         fill(&mut message, msg);
+        // The link is kept until the post's outcome has come, as for the posts of a
+        // `TransactionalPublisher`: `post` returns only with it.
         let outcome = sender
             .send(address, async |sender| {
-                txn.txn.post(sender, message).await.map_err(post_failure)
+                let outcome = txn.txn.post(sender, message).await.map_err(post_failure)?;
+                Ok(ready(Ok(outcome)))
             })
             .await?;
         accepted(outcome, address)?;

@@ -42,7 +42,7 @@ use crate::in_process::TxnBuffer;
 use crate::message::{fill, framed, keep};
 use crate::publisher::accepted;
 use crate::sender_links::{SendFailure, stops_the_session};
-use crate::session::{Ended, Watch, reason};
+use crate::session::{Ended, Watch, session_end};
 
 mod owned;
 
@@ -234,9 +234,12 @@ impl Publisher for AmqpTxnPublisher {
         fill(&mut message, msg);
 
         if let Some(txn) = txn.as_ref() {
+            // A post keeps the link until its outcome has come, unlike a plain publish: the
+            // transaction's lock holds one post at a time anyway, so there is nothing to overlap.
             let outcome = sender
                 .send(address, async |sender| {
-                    txn.txn.post(sender, message).await.map_err(post_failure)
+                    let outcome = txn.txn.post(sender, message).await.map_err(post_failure)?;
+                    Ok(ready(Ok(outcome)))
                 })
                 .await?;
             Ok(accepted(outcome, address)?)
@@ -311,12 +314,12 @@ where
             Ok(value) => return Ok(value),
             Err(failed) => failed,
         },
-        ended = &mut *ended => return Err(AmqpError::Transaction(
-            LinkStateError::SessionStopped(reason(ended)).to_string(),
+        why = session_end(ended) => return Err(AmqpError::Transaction(
+            LinkStateError::SessionStopped(why).to_string(),
         )),
     };
     if stopped(&failed) {
-        let _ = ended.await;
+        session_end(ended).await;
     }
     Err(AmqpError::Transaction(failed.to_string()))
 }

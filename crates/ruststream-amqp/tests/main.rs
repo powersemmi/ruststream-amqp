@@ -10,6 +10,7 @@ mod live_correlation;
 mod live_descriptor;
 mod live_headers;
 mod live_lost_connection;
+mod live_overlapping;
 mod live_reply_link;
 mod live_request_reply;
 mod live_retry;

@@ -21,33 +21,33 @@ use fe2o3_amqp_types::primitives::Value;
 use fe2o3_amqp_types::transaction::Coordinator;
 use futures::FutureExt;
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::unconstrained;
 
 use crate::error::box_err;
 use crate::sender_links::close_sender;
 use crate::subscriber::is_per_message;
 
-/// Resolves, with the reason, once the shared session has ended and the connection with it or
-/// without it.
+/// Holds the reason once the shared session has ended and the connection with it or without it.
 ///
 /// Why it has to be told: the client keeps the sender of a pending outcome in the link's own map,
 /// which outlives the session, so a publish whose session has ended would wait for ever. Each link
-/// holds one of these beside itself and polls it next to the outcome, which costs no lock and no
-/// allocation per publish.
-pub(crate) type Ended = oneshot::Receiver<SessionStopReason>;
+/// holds one of these beside itself, and every publish that waits polls a clone of it next to its
+/// outcome, which costs two reference counts and no allocation.
+pub(crate) type Ended = watch::Receiver<Option<SessionStopReason>>;
 
-/// What [`Ended`] resolved to. A dropped sender means the task owning the session is gone, so
-/// nothing serves the session any more.
-pub(crate) fn reason(
-    ended: Result<SessionStopReason, oneshot::error::RecvError>,
-) -> SessionStopReason {
-    ended.unwrap_or(SessionStopReason::Ended)
+/// Waits for the session's end and returns the reason. A dropped sender means the task owning the
+/// session is gone, so nothing serves the session any more.
+pub(crate) async fn session_end(ended: &mut Ended) -> SessionStopReason {
+    let why = ended.wait_for(Option::is_some).await;
+    why.ok()
+        .and_then(|why| why.clone())
+        .unwrap_or(SessionStopReason::Ended)
 }
 
 /// What a link holds to hear that the session it is attached on has ended.
 pub(crate) struct Watch {
-    /// Resolves with the reason. A link polls it next to the outcome it waits for.
+    /// Holds the reason from the session's end on. Read it with [`session_end`].
     pub(crate) ended: Ended,
     /// Set, before `ended` resolves, once the session is over while the connection lives: the link
     /// is of no further use, and the next publish to its address attaches another on a new session.
@@ -194,16 +194,16 @@ impl SharedSession {
 /// The links that are waiting to hear of the session's end.
 #[derive(Default)]
 struct Watching {
-    links: Vec<(oneshot::Sender<SessionStopReason>, Arc<AtomicBool>)>,
+    links: Vec<(watch::Sender<Option<SessionStopReason>>, Arc<AtomicBool>)>,
     ended: Option<SessionStopReason>,
 }
 
 impl Watching {
     fn add(&mut self) -> Watch {
-        let (tell, ended) = oneshot::channel();
+        let (tell, ended) = watch::channel(None);
         let lost = Arc::new(AtomicBool::new(false));
         if let Some(reason) = &self.ended {
-            Self::hear(tell, &lost, reason);
+            Self::hear(&tell, &lost, reason);
         } else {
             // Every transaction adds one, so those whose link is gone are cleared out before the
             // list would grow.
@@ -217,7 +217,7 @@ impl Watching {
 
     fn tell(&mut self, reason: SessionStopReason) {
         for (tell, lost) in self.links.drain(..) {
-            Self::hear(tell, &lost, &reason);
+            Self::hear(&tell, &lost, &reason);
         }
         self.ended = Some(reason);
     }
@@ -225,14 +225,15 @@ impl Watching {
     /// The flag goes first: whoever hears the reason finds every link of the session marked. A
     /// connection that is gone marks nothing, since no session can follow on it.
     fn hear(
-        tell: oneshot::Sender<SessionStopReason>,
+        tell: &watch::Sender<Option<SessionStopReason>>,
         lost: &AtomicBool,
         reason: &SessionStopReason,
     ) {
         if outlived_by_the_connection(reason) {
             lost.store(true, Ordering::Release);
         }
-        let _ = tell.send(reason.clone());
+        // Kept by a link that has not attached a publish to it yet, so never lost.
+        tell.send_replace(Some(reason.clone()));
     }
 }
 
@@ -414,27 +415,27 @@ mod tests {
     #[test]
     fn a_link_is_marked_before_it_hears_that_the_session_ended() {
         let mut watching = Watching::default();
-        let mut before = watching.add();
+        let before = watching.add();
 
         watching.tell(SessionStopReason::RemoteEnded);
-        let mut after = watching.add();
+        let after = watching.add();
 
-        for watch in [&mut before, &mut after] {
+        for watch in [&before, &after] {
             assert!(watch.lost.load(Ordering::Acquire));
-            assert_eq!(watch.ended.try_recv(), Ok(SessionStopReason::RemoteEnded));
+            assert_eq!(*watch.ended.borrow(), Some(SessionStopReason::RemoteEnded));
         }
     }
 
     #[test]
     fn a_link_of_a_lost_connection_is_not_marked() {
         let mut watching = Watching::default();
-        let mut watch = watching.add();
+        let watch = watching.add();
 
         watching.tell(SessionStopReason::ConnectionStopped(
             ConnectionStopReason::Closed,
         ));
 
         assert!(!watch.lost.load(Ordering::Acquire));
-        assert!(watch.ended.try_recv().is_ok());
+        assert!(watch.ended.borrow().is_some());
     }
 }

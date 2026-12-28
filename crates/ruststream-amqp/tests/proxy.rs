@@ -39,6 +39,8 @@ enum Rewrite {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+// Each is a fault of its own that a test switches on, and they combine freely.
+#[allow(clippy::struct_excessive_bools)]
 struct State {
     /// Raised by a cut: every connection opened before it closes.
     generation: u64,
@@ -54,6 +56,8 @@ struct State {
     withhold_after_transfer: bool,
     /// How long every frame is on its way, in each direction.
     delay: Duration,
+    /// Keep the next outcome of the broker's back until it is released.
+    hold_outcome: bool,
 }
 
 #[derive(Debug, Default)]
@@ -70,6 +74,10 @@ struct Seen {
     outcomes_withheld: usize,
     /// Transfers the broker sent to the client.
     server_transfers: usize,
+    /// Transfers the client sent to the broker.
+    client_transfers: usize,
+    /// The outcome kept back.
+    held_outcome: Option<Vec<u8>>,
     /// Detaches the broker sent to the client.
     server_detaches: usize,
     /// Ends the client sent towards the broker.
@@ -92,12 +100,22 @@ struct Seen {
 
 impl Seen {
     /// Asks the broker, in the client's name, to close the link `handle` of `channel`.
-    fn ask_detach(&mut self, channel: u16, handle: u32) {
+    fn ask_detach(&mut self, channel: u16, handle: u32, closed: bool) {
         self.swallow_detach.push((channel, handle));
         let handle = u8::try_from(handle).expect("a small handle");
         self.ask_broker(
             channel,
-            &[0x00, 0x53, DETACH, 0xc0, 0x04, 0x02, 0x52, handle, 0x41],
+            &[
+                0x00,
+                0x53,
+                DETACH,
+                0xc0,
+                0x04,
+                0x02,
+                0x52,
+                handle,
+                0x42 - u8::from(closed),
+            ],
         );
     }
 
@@ -294,6 +312,41 @@ impl Proxy {
         self.shared.until(|seen| seen.outcomes_withheld > 0).await;
     }
 
+    /// Resolves once the client has sent `count` transfers since the proxy started.
+    pub(crate) async fn client_transferred(&self, count: usize) {
+        self.shared
+            .until(|seen| seen.client_transfers >= count)
+            .await;
+    }
+
+    /// Keeps the broker's next outcome back, until [`Proxy::release_outcome`].
+    pub(crate) fn hold_next_outcome(&self) {
+        self.shared
+            .state
+            .send_modify(|state| state.hold_outcome = true);
+    }
+
+    /// Resolves once an outcome is held.
+    pub(crate) async fn outcome_held(&self) {
+        self.shared.until(|seen| seen.held_outcome.is_some()).await;
+    }
+
+    /// Sends the client the outcome held, rewritten to say `released` when `refused` is set.
+    pub(crate) fn release_outcome(&self, refused: bool) {
+        let mut seen = self.shared.seen();
+        let mut frame = seen.held_outcome.take().expect("an outcome is held");
+        if refused {
+            const ACCEPTED: [u8; 3] = [0x00, 0x53, 0x24];
+            let state = frame.windows(ACCEPTED.len()).rposition(|b| b == ACCEPTED);
+            frame[state.expect("the outcome is accepted") + 2] = 0x26;
+        }
+        seen.to_client
+            .as_ref()
+            .expect("a connection is open")
+            .send((Instant::now(), frame))
+            .expect("the connection is open");
+    }
+
     /// Resolves once a transfer of the broker's has been forwarded to the client.
     pub(crate) async fn broker_transferred(&self) {
         self.shared.until(|seen| seen.server_transfers > 0).await;
@@ -339,14 +392,21 @@ impl Proxy {
     pub(crate) fn detach_sender_from_the_broker_side(&self) {
         let mut seen = self.shared.seen();
         let (channel, handle) = seen.sender.expect("the client attached a sender");
-        seen.ask_detach(channel, handle);
+        seen.ask_detach(channel, handle, true);
+    }
+
+    /// The same, except that the broker detaches the link and does not close it.
+    pub(crate) fn detach_sender_without_closing_it(&self) {
+        let mut seen = self.shared.seen();
+        let (channel, handle) = seen.sender.expect("the client attached a sender");
+        seen.ask_detach(channel, handle, false);
     }
 
     /// The same for every sender link the client attached.
     pub(crate) fn detach_every_sender_from_the_broker_side(&self) {
         let mut seen = self.shared.seen();
         for (channel, handle) in seen.senders.clone() {
-            seen.ask_detach(channel, handle);
+            seen.ask_detach(channel, handle, true);
         }
     }
 
@@ -354,7 +414,7 @@ impl Proxy {
     pub(crate) fn detach_receiver_from_the_broker_side(&self) {
         let mut seen = self.shared.seen();
         let (channel, handle) = seen.receiver.expect("the client attached a receiver");
-        seen.ask_detach(channel, handle);
+        seen.ask_detach(channel, handle, true);
     }
 
     /// Has the broker end the session of the client's latest receiver link, which the client did
@@ -453,11 +513,19 @@ async fn read(
     from_client: bool,
 ) {
     while let Some(frame) = frame(&mut from).await {
-        if from_client && inspect(&mut shared.seen(), &frame) {
+        let forwarded = if from_client {
+            // Noted and queued under one lock: a test that has seen a frame of the client's then
+            // speaks to the broker after it, never ahead of it.
+            let mut seen = shared.seen();
+            let swallowed = inspect(&mut seen, &frame);
+            let forwarded = swallowed || to.send((Instant::now(), frame)).is_ok();
+            drop(seen);
             shared.moved.notify_waiters();
-            continue;
-        }
-        if to.send((Instant::now(), frame)).is_err() {
+            forwarded
+        } else {
+            to.send((Instant::now(), frame)).is_ok()
+        };
+        if !forwarded {
             break;
         }
     }
@@ -488,6 +556,7 @@ fn inspect(seen: &mut Seen, frame: &[u8]) -> bool {
                 return true;
             }
         }
+        Some((_, TRANSFER, _)) => seen.client_transfers += 1,
         Some((channel, END, _)) => {
             if seen.swallow_end == Some(channel) {
                 seen.swallow_end = None;
@@ -524,6 +593,12 @@ async fn write(
                 break;
             }
             let code = performative(&frame).map(|(_, code, _)| code);
+            if code == Some(DISPOSITION) && now.hold_outcome {
+                shared.state.send_modify(|state| state.hold_outcome = false);
+                shared.seen().held_outcome = Some(frame);
+                shared.moved.notify_waiters();
+                continue;
+            }
             if code.is_some_and(|code| code < 64 && now.withheld & (1 << code) != 0) {
                 if code == Some(DISPOSITION) {
                     shared.seen().outcomes_withheld += 1;
