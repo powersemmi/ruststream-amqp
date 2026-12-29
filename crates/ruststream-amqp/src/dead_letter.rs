@@ -6,7 +6,7 @@
 //! sends and delivers it to nobody, while a receiver asking the same is refused and changes
 //! nothing.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 
 use fe2o3_amqp::connection::ConnectionHandle;
@@ -22,23 +22,28 @@ use tokio::time::timeout;
 use crate::broker::{AmqpCore, CLOSE_LIMIT, PumpGuard};
 use crate::error::AmqpError;
 
-/// The dead-letter destinations the registrations on one connection declared.
+/// The dead-letter destinations the registrations on one connection declared, each with the lock
+/// that gives the publishes there their turn while no sender link is attached.
 #[derive(Debug, Default)]
-pub(crate) struct DeadLetters(StdMutex<HashSet<String>>);
+pub(crate) struct DeadLetters(StdMutex<HashMap<String, Arc<Mutex<()>>>>);
 
 impl DeadLetters {
+    /// Registers `address`. One declared again keeps its lock, which a publish may hold.
     pub(crate) fn expect(&self, address: &str) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(address.to_owned());
+            .entry(address.to_owned())
+            .or_default();
     }
 
-    pub(crate) fn holds(&self, address: &str) -> bool {
+    /// The lock of `address`, or `None` where no registration declared it.
+    pub(crate) fn turns(&self, address: &str) -> Option<Arc<Mutex<()>>> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .contains(address)
+            .get(address)
+            .cloned()
     }
 }
 
