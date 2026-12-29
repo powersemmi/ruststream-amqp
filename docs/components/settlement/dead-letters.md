@@ -20,6 +20,7 @@ The dead-letter address is an ordinary address: a subscription of this service, 
 On a broker that creates addresses on demand, as ActiveMQ Artemis does, a dead-letter address nobody has used becomes a queue, so the letter waits for its reader.
 An address that is a topic already stays one, and a dead-letter address meant as a topic is created beforehand.
 On RabbitMQ the queue has to exist.
+An address that begins with `/queues/` or `/exchanges/` is taken for one of RabbitMQ's, whatever the broker, so no queue is asked for there.
 The connection of the subscription's broker asks for the queue: when a retry policy of your own publishes through another `AmqpBroker`, that connection does not know the name, so the address has to exist there already.
 On Artemis the account needs the permission to create a queue at the address: one that may create the address but no queue has the publish refused.
 Where the account may not read the address, a warning names it, and the letter is published as usual.

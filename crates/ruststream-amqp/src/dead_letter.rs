@@ -22,14 +22,25 @@ use tokio::time::timeout;
 use crate::broker::{AmqpCore, CLOSE_LIMIT, PumpGuard};
 use crate::error::AmqpError;
 
-/// The dead-letter destinations the registrations on one connection declared, each with the lock
-/// that gives the publishes there their turn while no sender link is attached.
+/// The lock that gives the publishes to one address their turn while no sender link is attached.
+pub(crate) type Turns = Arc<Mutex<()>>;
+
+/// How the addresses of `RabbitMQ` begin. It creates none on demand, so there is nothing to ask
+/// for, and the ask would do harm: a queue declared `auto_delete` that nobody has read yet goes,
+/// with all it holds, when the receiver that asked detaches.
+const RABBITMQ: [&str; 2] = ["/queues/", "/exchanges/"];
+
+/// The dead-letter destinations the registrations on one connection declared, each with its turns.
 #[derive(Debug, Default)]
-pub(crate) struct DeadLetters(StdMutex<HashMap<String, Arc<Mutex<()>>>>);
+pub(crate) struct DeadLetters(StdMutex<HashMap<String, Turns>>);
 
 impl DeadLetters {
-    /// Registers `address`. One declared again keeps its lock, which a publish may hold.
+    /// Registers `address`, unless it is one of `RabbitMQ`'s. One declared again keeps its lock,
+    /// which a publish may hold.
     pub(crate) fn expect(&self, address: &str) {
+        if RABBITMQ.iter().any(|prefix| address.starts_with(prefix)) {
+            return;
+        }
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -37,8 +48,8 @@ impl DeadLetters {
             .or_default();
     }
 
-    /// The lock of `address`, or `None` where no registration declared it.
-    pub(crate) fn turns(&self, address: &str) -> Option<Arc<Mutex<()>>> {
+    /// The lock of `address`, or `None` where none is registered.
+    pub(crate) fn turns(&self, address: &str) -> Option<Turns> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
