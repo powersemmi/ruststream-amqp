@@ -801,6 +801,66 @@ async fn an_account_that_may_not_read_still_sends_and_is_warned_once() {
     assert!(warnings[0].contains("may be lost"), "{warnings:?}");
 }
 
+/// The subscriptions have taken every session the connection may have, so none is left to ask on.
+/// The letter goes out as before, to an address the broker makes a topic, and nothing keeps it.
+#[tokio::test]
+async fn a_letter_whose_queue_could_not_be_asked_for_is_warned_about() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let connected = connect(&url).await;
+    let source = name("dl.sessions.orders");
+    let mut subscriptions = Vec::new();
+    while let Ok(subscription) = connected
+        .subscribe_address(AmqpAddress::queue(&source))
+        .await
+    {
+        subscriptions.push(subscription);
+        assert!(subscriptions.len() < 1000, "the sessions run out");
+    }
+    let dead = name("dl.sessions.dead");
+    declare(&connected, &dead);
+    let warnings = Warnings::default();
+    {
+        let _set = tracing::subscriber::set_default(warnings.clone());
+        send(&connected.publisher(), &dead)
+            .await
+            .expect("the dead letter is taken");
+    }
+    let warnings = warnings.lines();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&dead), "{warnings:?}");
+    assert!(warnings[0].contains("may be lost"), "{warnings:?}");
+    drop(subscriptions);
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// The broker answers everything but the ask. The letter goes out once the wait is over.
+#[tokio::test]
+async fn a_letter_whose_ask_was_not_answered_is_warned_about() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url()).await;
+    let dead = name("dl.silent.dead");
+    declare(&connected, &dead);
+    let warnings = Warnings::default();
+    {
+        let _set = tracing::subscriber::set_default(warnings.clone());
+        proxy.hold_next_attach();
+        timeout(RECV_TIMEOUT, send(&connected.publisher(), &dead))
+            .await
+            .expect("the wait for the answer ends")
+            .expect("the dead letter is taken");
+    }
+    let warnings = warnings.lines();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(&dead), "{warnings:?}");
+    assert!(warnings[0].contains("may be lost"), "{warnings:?}");
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
 /// The stand's user may send and create addresses under `noqueue.`, and may create no queue: the
 /// address is left taking queue readers only, and a letter nothing can keep is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
