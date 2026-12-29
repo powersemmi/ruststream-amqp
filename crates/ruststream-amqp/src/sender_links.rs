@@ -282,7 +282,13 @@ pub(crate) async fn close_sender(mut sender: Sender) -> Result<(), DetachError> 
     // which a shutdown closing a full cache of links can be.
     match unconstrained(sender.on_detach()).now_or_never() {
         // The session is gone rather than the link: the close reports that.
-        None | Some(DetachError::SessionStopped(_)) => sender.close().await,
+        None | Some(DetachError::SessionStopped(_)) => match sender.close().await {
+            // The broker's own detach crossed the close, or answered it: the link is closed, and
+            // what the broker says of the address, such as a reply queue that went with its
+            // reader, is no failure to close it.
+            Err(DetachError::RemoteClosedWithError(_)) => Ok(()),
+            closed => closed,
+        },
         Some(_) => Ok(()),
     }
 }
