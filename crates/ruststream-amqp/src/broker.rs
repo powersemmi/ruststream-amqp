@@ -34,7 +34,8 @@ use fe2o3_amqp_types::primitives::{Array, Symbol};
 #[cfg(feature = "testing")]
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{
-    AddressedCopies, Broker, ConnectedBroker, DefaultPublish, DescribeServer, ServerSpec, Subscribe,
+    AddressedCopies, Broker, ConnectedBroker, DeclareRetryError, DefaultPublish, DescribeServer,
+    RetryDeclaration, ServerSpec, Subscribe,
 };
 #[cfg(feature = "testing")]
 use ruststream::{OutgoingMessage, RawMessage};
@@ -51,6 +52,7 @@ use crate::address::{AmqpAddress, SettleMode};
 #[cfg(feature = "asyncapi")]
 use crate::bindings;
 use crate::config::{Sasl, sasl_profile};
+use crate::dead_letter::DeadLetters;
 use crate::error::{AmqpError, box_err};
 #[cfg(feature = "testing")]
 use crate::in_process::{self, Bus};
@@ -116,6 +118,8 @@ pub(crate) struct AmqpCore {
     /// The sender links attached on that session, owned here rather than by the publisher handle
     /// that attached them. See [`SenderLink`] for why the connection has to own them.
     senders: Mutex<SenderLinks>,
+    /// The addresses a sender link to which is preceded by an ask for a queue.
+    pub(crate) dead_letters: DeadLetters,
     /// The pump tasks of the subscriptions on this connection, each ending a session of its own.
     pub(crate) pumps: Pumps,
     /// The reply link the requests share.
@@ -152,6 +156,16 @@ impl AmqpCore {
         if let Some(link) = senders.get(address) {
             return Ok(link);
         }
+        let mut asked = None;
+        if self.dead_letters.holds(address) {
+            // Outside the lock: publishes to other addresses do not wait for this answer.
+            drop(senders);
+            asked = Some(self.ask_for_queue(address).await?);
+            senders = self.senders.lock().await;
+            if let Some(link) = senders.get(address) {
+                return Ok(link);
+            }
+        }
         // Checked again under the lock: shutdown drains the cache under it, and a link attached
         // afterwards would never be closed.
         self.ensure_open()?;
@@ -163,6 +177,8 @@ impl AmqpCore {
                 address: address.to_owned(),
                 source: box_err(e),
             })?;
+        // Released only now that the sender is on the address.
+        drop(asked);
         Ok(senders.insert(address, SenderLink::new(sender, watch), &self.runtime))
     }
 
@@ -618,6 +634,7 @@ impl Broker for AmqpBroker {
                     session: SharedSession::own(Arc::clone(&conn), session, &Handle::current()),
                     conn,
                     senders: Mutex::default(),
+                    dead_letters: DeadLetters::default(),
                     pumps: Pumps::new(),
                     replies: ReplyHub::default(),
                     abandon: StdMutex::new(Some(abandon)),
@@ -780,6 +797,10 @@ impl ConnectedAmqpBroker {
             }
         };
         core.ensure_open()?;
+        // Known before the first delivery, so before the first letter.
+        if let Some(dead_letter) = address.dead_letter() {
+            core.dead_letters.expect(dead_letter);
+        }
         // The client starts the session's task on the runtime that begins it, and the pump is a
         // task too, so the whole opening runs on the connection's runtime whoever calls it. One
         // task per subscription opened, nothing per delivery.
@@ -849,6 +870,26 @@ impl Subscribe for ConnectedAmqpBroker {
 
     async fn subscribe(&self, name: &str) -> Result<Self::Subscriber, Self::Error> {
         self.subscribe_address(AmqpAddress::raw(name)).await
+    }
+
+    /// The runtime applies the cap and publishes the dead letters, so the one thing the
+    /// connection takes from a declaration is where they go: see
+    /// [`AmqpAddress`](crate::AmqpAddress).
+    fn declare_retry(
+        &self,
+        _name: &str,
+        declaration: &RetryDeclaration,
+    ) -> Result<(), DeclareRetryError> {
+        match &self.link {
+            Link::Amqp(core) => {
+                if let Some(dead_letter) = declaration.dead_letter() {
+                    core.dead_letters.expect(dead_letter);
+                }
+            }
+            #[cfg(feature = "testing")]
+            Link::InProcess(_) => {}
+        }
+        Ok(())
     }
 }
 
