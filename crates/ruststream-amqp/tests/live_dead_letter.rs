@@ -17,6 +17,7 @@ use fe2o3_amqp::session::SessionHandle;
 use fe2o3_amqp::{Connection, Receiver, Sender, Session};
 use fe2o3_amqp_types::messaging::{ApplicationProperties, Body, Message, Properties, Source};
 use fe2o3_amqp_types::primitives::Value;
+use futures::future::join_all;
 use futures::{Stream, StreamExt};
 use ruststream::runtime::RunningApp;
 use ruststream::{
@@ -389,6 +390,11 @@ async fn refused_on_rabbit(url: String) {
     let missing = format!("/queues/{}", name("dl.missing"));
     declare(&connected, &missing);
     let publisher = connected.publisher();
+    // Attached ahead of the refusal: a link attached right after one may get the number the client
+    // is still detaching (fault 1 in powersemmi/ruststream#906), which is not what is tested here.
+    send(&publisher, RABBIT_DEAD)
+        .await
+        .expect("publish succeeds");
     let refused = send(&publisher, &missing)
         .await
         .expect_err("the broker has no such queue");
@@ -403,12 +409,17 @@ async fn refused_on_rabbit(url: String) {
         .subscribe_address(AmqpAddress::queue(RABBIT_DEAD))
         .await
         .expect("the queue subscription opens");
-    let arrived = timeout(RECV_TIMEOUT, pin!(letters.stream()).next())
-        .await
-        .expect("the letter must arrive")
-        .expect("the stream is open")
-        .expect("the delivery is read");
-    arrived.ack().await.expect("ack succeeds");
+    {
+        let mut stream = pin!(letters.stream());
+        for _ in 0..2 {
+            let arrived = timeout(RECV_TIMEOUT, stream.next())
+                .await
+                .expect("the letter must arrive")
+                .expect("the stream is open")
+                .expect("the delivery is read");
+            arrived.ack().await.expect("ack succeeds");
+        }
+    }
     connected.shutdown().await.expect("shutdown succeeds");
 }
 
@@ -761,6 +772,9 @@ async fn an_account_that_may_not_create_queues_is_told_its_letter_is_not_kept() 
     let dead = name("noqueue.dead");
     declare(&connected, &dead);
     let publisher = connected.publisher();
+    let other = name("dl.after.noqueue");
+    // Attached ahead of the refusals, for the reason `refused_on_rabbit` gives.
+    send(&publisher, &other).await.expect("publish succeeds");
     for _ in 0..2 {
         let refused = send(&publisher, &dead)
             .await
@@ -770,7 +784,7 @@ async fn an_account_that_may_not_create_queues_is_told_its_letter_is_not_kept() 
             "{refused:?}"
         );
     }
-    send(&publisher, &name("dl.after.noqueue"))
+    send(&publisher, &other)
         .await
         .expect("a later publish to another address goes through");
     connected.shutdown().await.expect("shutdown succeeds");
@@ -794,6 +808,54 @@ async fn only_a_dead_letter_address_is_asked_for_as_a_queue_and_only_once() {
         send(&publisher, &dead).await.expect("publish succeeds");
     }
     assert_eq!(proxy.receivers_attached(), 1);
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// Letters that meet before the link is there share one ask, and go out as they were started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn letters_started_together_ask_once_and_arrive_in_order() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url()).await;
+    let dead = name("dl.together");
+    declare(&connected, &dead);
+    let publisher = connected.publisher();
+    let bodies: Vec<String> = (0..100).map(|n| n.to_string()).collect();
+    let letters =
+        join_all(bodies.iter().map(|body| {
+            publisher.publish(OutgoingMessage::new(dead.as_str(), body.as_bytes()), None)
+        }));
+    for outcome in timeout(RECV_TIMEOUT, letters)
+        .await
+        .expect("the publishes end")
+    {
+        outcome
+            .map_err(|failed| failed.into_parts().0)
+            .expect("publish succeeds");
+    }
+    assert_eq!(proxy.receivers_attached(), 1);
+
+    let mut reader = connected
+        .subscribe_address(AmqpAddress::queue(&dead))
+        .await
+        .expect("the queue subscription opens");
+    let mut arrived = Vec::new();
+    {
+        let mut stream = pin!(reader.stream());
+        while arrived.len() < bodies.len() {
+            let message = timeout(RECV_TIMEOUT, stream.next())
+                .await
+                .expect("every letter must arrive")
+                .expect("the stream is open")
+                .expect("the delivery is read");
+            arrived.push(String::from_utf8_lossy(message.payload()).into_owned());
+            message.ack().await.expect("ack succeeds");
+        }
+    }
+    assert_eq!(arrived, bodies);
+    drop(reader);
     connected.shutdown().await.expect("shutdown succeeds");
 }
 
