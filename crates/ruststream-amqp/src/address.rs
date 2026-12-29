@@ -14,7 +14,8 @@ use std::time::Duration;
 use ruststream::asyncapi::Bindings;
 use ruststream::runtime::IntoSource;
 use ruststream::{
-    AddressedCopies, RedeliveryAddress, RedeliveryAddressed, SubscriptionSource, nonzero,
+    AddressedCopies, RedeliveryAddress, RedeliveryAddressed, RetryDeclaration, SubscriptionSource,
+    nonzero,
 };
 
 #[cfg(feature = "asyncapi")]
@@ -171,6 +172,8 @@ pub struct AmqpAddress {
     credit: NonZeroU32,
     settle: SettleMode,
     batch_wait: Duration,
+    /// Where the registration sends what it gives up on.
+    dead_letter: Option<String>,
 }
 
 impl AmqpAddress {
@@ -181,6 +184,7 @@ impl AmqpAddress {
             credit: DEFAULT_CREDIT,
             settle: SettleMode::default(),
             batch_wait: DEFAULT_BATCH_WAIT,
+            dead_letter: None,
         }
     }
 
@@ -433,6 +437,10 @@ impl AmqpAddress {
         self.settle
     }
 
+    pub(crate) fn dead_letter(&self) -> Option<&str> {
+        self.dead_letter.as_deref()
+    }
+
     pub(crate) fn batch_wait_value(&self) -> Duration {
         self.batch_wait
     }
@@ -571,6 +579,13 @@ impl SubscriptionSource<ConnectedAmqpBroker> for AmqpAddress {
         connected.subscribe_address(self).await
     }
 
+    /// Keeps the dead-letter destination: before the first send there, the connection asks the
+    /// broker for a queue at that address.
+    fn declare_retry(mut self, declaration: &RetryDeclaration) -> Self {
+        self.dead_letter = declaration.dead_letter().map(ToOwned::to_owned);
+        self
+    }
+
     #[cfg(feature = "asyncapi")]
     fn channel_bindings(&self) -> Bindings {
         self.describe_channel()
@@ -591,6 +606,17 @@ impl RedeliveryAddressed<ConnectedAmqpBroker> for AmqpAddress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_descriptor_keeps_the_dead_letter_of_its_registration() {
+        let declaration = RetryDeclaration::new().with_dead_letter("orders.dead");
+        let declared = SubscriptionSource::<ConnectedAmqpBroker>::declare_retry(
+            AmqpAddress::queue("orders"),
+            &declaration,
+        );
+        assert_eq!(declared.dead_letter(), Some("orders.dead"));
+        assert_eq!(AmqpAddress::queue("orders").dead_letter(), None);
+    }
 
     #[test]
     fn empty_address_is_rejected_before_io() {

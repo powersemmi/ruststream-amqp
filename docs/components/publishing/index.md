@@ -21,6 +21,9 @@ Each publish waits for the broker's outcome of the transfer.
 Publishes to one address overlap and keep the order in which they were started; each returns with its own outcome.
 An `accepted` outcome completes it; `rejected`, `released` or `modified` fails it with the address and the outcome, so a refusal never passes as sent.
 
+On a broker that creates addresses on demand, as ActiveMQ Artemis does, a publish to an address nobody has read yet is kept only where the address is a queue already: start the reader first, or create the queue.
+[Dead letters](../settlement/dead-letters.md) get their queue from the connection.
+
 The message carries the encoded value as one `data` section.
 [Headers](./headers.md) ride the message's `properties` and `application-properties` sections, and the [partition key](./keys.md) rides `group-id`.
 A publish carries no per-message settings: the message goes out without the `header` section, so it is not durable and keeps the default priority and no time to live.

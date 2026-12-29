@@ -388,6 +388,16 @@ impl Proxy {
         self.shared.until(|seen| seen.server_transfers > 0).await;
     }
 
+    /// How many transfers the broker has sent to the client.
+    pub(crate) fn broker_transfers(&self) -> usize {
+        self.shared.seen().server_transfers
+    }
+
+    /// How many sender links the client has attached.
+    pub(crate) fn senders_attached(&self) -> usize {
+        self.shared.seen().senders.len()
+    }
+
     /// How many receiver links the client has attached.
     pub(crate) fn receivers_attached(&self) -> usize {
         self.shared.seen().receivers

@@ -7,6 +7,7 @@ mod bindings;
 mod broker;
 mod config;
 mod context;
+mod dead_letter;
 mod error;
 #[cfg(feature = "testing")]
 mod in_process;
