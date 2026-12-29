@@ -17,8 +17,8 @@ use fe2o3_amqp::session::SessionHandle;
 use fe2o3_amqp::{Connection, Receiver, Sender, Session};
 use fe2o3_amqp_types::messaging::{ApplicationProperties, Body, Message, Properties, Source};
 use fe2o3_amqp_types::primitives::Value;
-use futures::future::join_all;
-use futures::{Stream, StreamExt};
+use futures::future::{join, join_all};
+use futures::{FutureExt, Stream, StreamExt};
 use ruststream::runtime::RunningApp;
 use ruststream::{
     Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, RetryDeclaration, Settle, Subscribe,
@@ -434,6 +434,46 @@ async fn a_missing_dead_letter_queue_fails_as_any_missing_queue_on_rabbitmq_4_4(
 async fn a_missing_dead_letter_queue_fails_as_any_missing_queue_on_rabbitmq_4_1() {
     if let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") {
         refused_on_rabbit(url).await;
+    }
+}
+
+/// The ask would make this broker delete an `auto_delete` queue nobody has read yet, with the
+/// letters in it: the receiver that asked is the last one to leave.
+async fn not_asked_on_rabbit(url: String) {
+    let proxy = Proxy::start(&url).await;
+    let connected = connect(&proxy.url()).await;
+    declare(&connected, RABBIT_DEAD);
+    send(&connected.publisher(), RABBIT_DEAD)
+        .await
+        .expect("publish succeeds");
+    assert_eq!(proxy.receivers_attached(), 0);
+    let mut letters = connected
+        .subscribe_address(AmqpAddress::queue(RABBIT_DEAD))
+        .await
+        .expect("the queue subscription opens");
+    {
+        let mut stream = pin!(letters.stream());
+        let arrived = timeout(RECV_TIMEOUT, stream.next())
+            .await
+            .expect("the letter must arrive")
+            .expect("the stream is open")
+            .expect("the delivery is read");
+        arrived.ack().await.expect("ack succeeds");
+    }
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_receiver_visits_the_dead_letter_queue_on_rabbitmq_4_4() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_URL") {
+        not_asked_on_rabbit(url).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_receiver_visits_the_dead_letter_queue_on_rabbitmq_4_1() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") {
+        not_asked_on_rabbit(url).await;
     }
 }
 
@@ -855,6 +895,55 @@ async fn letters_started_together_ask_once_and_arrive_in_order() {
         }
     }
     assert_eq!(arrived, bodies);
+    drop(reader);
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// The link is there once the first letter is out, and the second still waits for its turn: a third
+/// goes behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_letter_does_not_overtake_one_that_waits_for_its_turn() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let connected = connect(&url).await;
+    let dead = name("dl.overtaken");
+    declare(&connected, &dead);
+    let publisher = connected.publisher();
+    let letter = |body: &'static str| {
+        let sent = publisher.publish(OutgoingMessage::new(dead.as_str(), body.as_bytes()), None);
+        sent.map(|sent| sent.map_err(|failed| failed.into_parts().0))
+    };
+    {
+        let mut first = pin!(letter("first"));
+        let mut second = pin!(letter("second"));
+        assert!((&mut first).now_or_never().is_none());
+        assert!((&mut second).now_or_never().is_none());
+        first.await.expect("publish succeeds");
+        // The third is polled ahead of the second.
+        let (third, second) = timeout(RECV_TIMEOUT, join(letter("third"), second))
+            .await
+            .expect("the publishes end");
+        second.expect("publish succeeds");
+        third.expect("publish succeeds");
+    }
+
+    let mut reader = connected
+        .subscribe_address(AmqpAddress::queue(&dead))
+        .await
+        .expect("the queue subscription opens");
+    {
+        let mut stream = pin!(reader.stream());
+        for expected in ["first", "second", "third"] {
+            let message = timeout(RECV_TIMEOUT, stream.next())
+                .await
+                .expect("every letter must arrive")
+                .expect("the stream is open")
+                .expect("the delivery is read");
+            assert_eq!(message.payload(), expected.as_bytes());
+            message.ack().await.expect("ack succeeds");
+        }
+    }
     drop(reader);
     connected.shutdown().await.expect("shutdown succeeds");
 }
