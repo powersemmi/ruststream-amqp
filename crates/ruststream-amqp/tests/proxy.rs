@@ -269,6 +269,13 @@ impl Proxy {
             .send_modify(|state| state.withheld |= 1 << ATTACH | 1 << FLOW);
     }
 
+    /// Keeps the broker's next answer to an attach back for good, while the rest goes through.
+    pub(crate) fn hold_next_attach(&self) {
+        self.shared
+            .state
+            .send_modify(|state| state.hold |= 1 << ATTACH);
+    }
+
     /// Puts the broker `delay` away: every frame takes that long in each direction, however many
     /// are on their way.
     pub(crate) fn delay(&self, delay: Duration) {

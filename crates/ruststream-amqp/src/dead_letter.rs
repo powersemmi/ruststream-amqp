@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use fe2o3_amqp::connection::ConnectionHandle;
 use fe2o3_amqp::link::receiver::CreditMode;
 use fe2o3_amqp::link::{ReceiverAttachError, SessionStopReason};
+use fe2o3_amqp::session::BeginError;
 use fe2o3_amqp::{Receiver, Session};
 use fe2o3_amqp_types::definitions::{AmqpError as Condition, ErrorCondition};
 use fe2o3_amqp_types::messaging::Source;
@@ -91,22 +92,39 @@ impl AmqpCore {
             released,
         })));
         match timeout(CLOSE_LIMIT, answered).await {
-            Ok(Ok(Some(refusal))) if is_unauthorized(&refusal) => tracing::warn!(
+            Ok(Ok(Answer::Refused(refusal))) if is_unauthorized(&refusal) => tracing::warn!(
                 address,
                 error = %refusal,
                 "no permission to read the dead-letter address, so a letter to it may be lost \
                  if it is new"
             ),
-            Ok(Ok(Some(refusal))) => {
+            Ok(Ok(Answer::Refused(refusal))) => {
                 tracing::debug!(address, error = %refusal, "no queue was made for dead letters");
             }
-            Ok(Ok(None)) => {}
-            Ok(Err(_)) | Err(_) => {
-                tracing::debug!(address, "the ask for a dead-letter queue was not answered");
-            }
+            // The task gives the ask up only for a shutdown, which the caller's own check reports.
+            Ok(Ok(Answer::Attached) | Err(_)) => {}
+            Ok(Ok(Answer::NoSession(error))) => tracing::warn!(
+                address,
+                %error,
+                "no session to ask for a dead-letter queue on, so a letter to the address may be \
+                 lost if it is new"
+            ),
+            Err(_) => tracing::warn!(
+                address,
+                "the broker did not answer the ask for a dead-letter queue, so a letter to the \
+                 address may be lost if it is new"
+            ),
         }
         Ok(Asked { _release: release })
     }
+}
+
+/// What became of the ask.
+enum Answer {
+    Attached,
+    Refused(ReceiverAttachError),
+    /// Nothing was asked: the connection has no session left, or is gone.
+    NoSession(BeginError),
 }
 
 struct Ask {
@@ -114,7 +132,7 @@ struct Ask {
     link: String,
     address: String,
     guard: PumpGuard,
-    answer: oneshot::Sender<Option<ReceiverAttachError>>,
+    answer: oneshot::Sender<Answer>,
     released: oneshot::Receiver<()>,
 }
 
@@ -133,7 +151,7 @@ async fn hold_receiver(ask: Ask) {
     let mut session = match begun {
         Ok(session) => session,
         Err(error) => {
-            tracing::debug!(address, %error, "no session to ask for a dead-letter queue on");
+            drop(answer.send(Answer::NoSession(error)));
             return;
         }
     };
@@ -150,14 +168,14 @@ async fn hold_receiver(ask: Ask) {
     };
     match attached {
         Some(Ok(receiver)) => {
-            drop(answer.send(None));
+            drop(answer.send(Answer::Attached));
             tokio::select! {
                 _ = released => {}
                 () = stopped(&mut guard.stop) => {}
             }
             drop(timeout(CLOSE_LIMIT, receiver.close()).await);
         }
-        Some(Err(refusal)) => drop(answer.send(Some(refusal))),
+        Some(Err(refusal)) => drop(answer.send(Answer::Refused(refusal))),
         None => {}
     }
     drop(timeout(CLOSE_LIMIT, session.end()).await);
