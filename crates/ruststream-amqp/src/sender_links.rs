@@ -17,6 +17,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::{JoinSet, unconstrained};
 
+use crate::dead_letter::Turns;
 use crate::error::{AmqpError, box_err};
 use crate::session::{Ended, Watch, session_end};
 
@@ -112,20 +113,34 @@ pub(crate) struct SenderLink {
     /// Set with [`Slot::Failed`], and by the session's owner once the session is over, for the
     /// cache to read without waiting for the slot.
     failed: Arc<AtomicBool>,
+    /// Where the publishes to a dead-letter address wait for their turn, which some may still do
+    /// once this link is attached.
+    turns: Option<Turns>,
 }
 
 impl SenderLink {
-    pub(crate) fn new(sender: Sender, watch: Watch) -> Self {
+    pub(crate) fn new(sender: Sender, watch: Watch, turns: Option<Turns>) -> Self {
         let Watch { ended, lost } = watch;
-        Self::holding(Slot::Live(sender), ended, lost)
+        Self::holding(Slot::Live(sender), ended, lost, turns)
     }
 
-    fn holding(slot: Slot, ended: Ended, failed: Arc<AtomicBool>) -> Self {
+    /// Whether publishes started before this link was attached may still wait for their turn on it.
+    pub(crate) fn is_waited_for(&self) -> bool {
+        // Each of them holds a clone, made under the lock of the links, beside this one and the one
+        // of the declared addresses. An earlier link not dropped yet counts too, which costs the
+        // publishes meanwhile a turn and nothing else.
+        self.turns
+            .as_ref()
+            .is_some_and(|turns| Arc::strong_count(turns) > 2)
+    }
+
+    fn holding(slot: Slot, ended: Ended, failed: Arc<AtomicBool>, turns: Option<Turns>) -> Self {
         Self {
             slot: Mutex::new(slot),
             due: RwLock::new(()),
             ended,
             failed,
+            turns,
         }
     }
 
@@ -387,7 +402,7 @@ mod tests {
 
     /// A link with nothing attached, which needs no server and closes at once.
     fn detached() -> SenderLink {
-        SenderLink::holding(Slot::Closed, watch::channel(None).1, Arc::default())
+        SenderLink::holding(Slot::Closed, watch::channel(None).1, Arc::default(), None)
     }
 
     fn add(links: &mut SenderLinks, address: &str) -> Arc<SenderLink> {
@@ -416,7 +431,7 @@ mod tests {
         let mut links = SenderLinks::default();
         let lost = Arc::new(AtomicBool::new(false));
         let ended = watch::channel(None).1;
-        let link = SenderLink::holding(Slot::Closed, ended, Arc::clone(&lost));
+        let link = SenderLink::holding(Slot::Closed, ended, Arc::clone(&lost), None);
         links.insert("gone", link, &Handle::current());
         add(&mut links, "kept");
 

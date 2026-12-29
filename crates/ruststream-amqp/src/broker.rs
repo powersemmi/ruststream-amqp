@@ -21,8 +21,10 @@ use std::future::{Future, ready};
 use std::hash::{BuildHasher, Hasher};
 use std::mem;
 use std::panic::resume_unwind;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use fe2o3_amqp::connection::{Connection, ConnectionHandle, Error as ConnectionError};
@@ -31,6 +33,7 @@ use fe2o3_amqp::sasl_profile::SaslProfile;
 use fe2o3_amqp::session::Session;
 use fe2o3_amqp_types::messaging::Source;
 use fe2o3_amqp_types::primitives::{Array, Symbol};
+use futures::poll;
 #[cfg(feature = "testing")]
 use ruststream::testing::{Coordinator, InProcess, TestableBroker};
 use ruststream::{
@@ -43,6 +46,7 @@ use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::sync::{Mutex, OnceCell, mpsc, watch};
+use tokio::task::unconstrained;
 use tokio::time::timeout;
 use url::Url;
 
@@ -153,17 +157,27 @@ impl AmqpCore {
     #[allow(clippy::significant_drop_tightening)]
     pub(crate) async fn sender_for(&self, address: &str) -> Result<Arc<SenderLink>, AmqpError> {
         let mut senders = self.senders.lock().await;
-        if let Some(link) = senders.get(address) {
+        // Publishes still waiting for their turn were started earlier, so this one goes behind them.
+        if let Some(link) = senders.get(address)
+            && !link.is_waited_for()
+        {
             return Ok(link);
         }
         let mut asked = None;
         let turns = self.dead_letters.turns(address);
         let _turn;
         if let Some(turns) = &turns {
-            // Outside the lock: publishes to other addresses do not wait for this answer. Those to
-            // this one wait for their turn, which keeps their order and makes one ask serve all.
+            // The place in the queue is taken under the lock, and the wait is outside it: publishes
+            // to other addresses do not wait for this answer. Those to this one wait for their
+            // turn, which keeps their order and makes one ask serve all. Unconstrained, because a
+            // task out of its cooperative budget would be told "not yet" and given no place.
+            let mut turn = pin!(unconstrained(turns.lock()));
+            let taken = poll!(turn.as_mut());
             drop(senders);
-            _turn = turns.lock().await;
+            _turn = match taken {
+                Poll::Ready(turn) => turn,
+                Poll::Pending => turn.await,
+            };
             senders = self.senders.lock().await;
             if let Some(link) = senders.get(address) {
                 return Ok(link);
@@ -185,7 +199,8 @@ impl AmqpCore {
             })?;
         // Released only now that the sender is on the address.
         drop(asked);
-        Ok(senders.insert(address, SenderLink::new(sender, watch), &self.runtime))
+        let link = SenderLink::new(sender, watch, turns.clone());
+        Ok(senders.insert(address, link, &self.runtime))
     }
 
     /// Closes everything inwards - the subscriptions' sessions, the links, the session carrying
