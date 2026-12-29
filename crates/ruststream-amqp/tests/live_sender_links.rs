@@ -430,3 +430,22 @@ async fn a_shutdown_over_links_the_broker_closed_reports_no_error() {
         .await
         .expect("shutdown succeeds");
 }
+
+/// The broker deletes a queue while the shutdown closes the link to it, as `RabbitMQ` does with the
+/// reply queue of a connection that answered its own request. Its detach, with an error, crosses
+/// the client's: the client has sent its own by the time it reads this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_that_crosses_the_brokers_detach_reports_no_error() {
+    let Some(url) = live::url("AMQP_TEST_URL") else {
+        return;
+    };
+    let (proxy, connected, prefix) = through_a_proxy(&url, "crossed").await;
+    publish(&connected.publisher(), &prefix)
+        .await
+        .expect("publish succeeds");
+
+    proxy.report_detaches_as_deletions();
+    answered(connected.shutdown())
+        .await
+        .expect("shutdown succeeds");
+}
