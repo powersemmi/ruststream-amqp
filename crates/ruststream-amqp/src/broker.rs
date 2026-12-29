@@ -157,14 +157,20 @@ impl AmqpCore {
             return Ok(link);
         }
         let mut asked = None;
-        if self.dead_letters.holds(address) {
-            // Outside the lock: publishes to other addresses do not wait for this answer.
+        let turns = self.dead_letters.turns(address);
+        let _turn;
+        if let Some(turns) = &turns {
+            // Outside the lock: publishes to other addresses do not wait for this answer. Those to
+            // this one wait for their turn, which keeps their order and makes one ask serve all.
             drop(senders);
-            asked = Some(self.ask_for_queue(address).await?);
+            _turn = turns.lock().await;
             senders = self.senders.lock().await;
             if let Some(link) = senders.get(address) {
                 return Ok(link);
             }
+            drop(senders);
+            asked = Some(self.ask_for_queue(address).await?);
+            senders = self.senders.lock().await;
         }
         // Checked again under the lock: shutdown drains the cache under it, and a link attached
         // afterwards would never be closed.
