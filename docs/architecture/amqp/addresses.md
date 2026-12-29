@@ -57,6 +57,13 @@ what it is. Other brokers address their nodes in their own way:
 [Azure Service Bus](https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-amqp-protocol-guide)
 names a queue by its name and a topic subscription `events/subscriptions/billing`.
 
+A sender asks for no capability. When a publish is the first to reach an address, ActiveMQ Artemis
+under its default settings creates it multicast with no queue: the message is kept by nobody, and a
+queue subscription to the address is refused afterwards. For a
+[dead letter](../../components/settlement/dead-letters.md) the connection first attaches a receiver
+that asks for `queue` and gives no credit. It makes a new address a queue, takes no message, and a
+topic refuses it and stays as it was.
+
 A receiver may ask for a dynamic source instead of naming one. The broker then creates a node,
 Artemis a temporary queue, and returns its address in its answer to the attach.
 All requests of a connection share one such receiver

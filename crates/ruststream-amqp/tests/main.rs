@@ -7,6 +7,7 @@ mod batches;
 mod conformance_amqp;
 mod integration_amqp;
 mod live_correlation;
+mod live_dead_letter;
 mod live_descriptor;
 mod live_headers;
 mod live_lost_connection;
