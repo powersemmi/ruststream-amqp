@@ -526,7 +526,7 @@ pub(crate) fn headers_from_amqp<B>(message: &Message<B>) -> HeaderMap {
 
 /// The header value of any `AMQP` message-id form: a string or binary id as its bytes, a UUID as
 /// its hyphenated lowercase hex, a number as its decimal digits.
-fn message_id_bytes(id: &MessageId) -> Bytes {
+pub(crate) fn message_id_bytes(id: &MessageId) -> Bytes {
     match id {
         MessageId::String(s) => Bytes::copy_from_slice(s.as_bytes()),
         MessageId::Binary(b) => Bytes::copy_from_slice(b),

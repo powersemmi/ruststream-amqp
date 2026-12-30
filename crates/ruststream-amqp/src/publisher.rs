@@ -11,6 +11,7 @@ use ruststream::asyncapi::Bindings;
 use ruststream::{
     OutgoingFor, PairError, PublishOutcome, PublishPolicy, Publisher, RequestReply, Take,
 };
+use tokio::sync::oneshot;
 
 #[cfg(feature = "asyncapi")]
 use crate::bindings;
@@ -19,8 +20,9 @@ use crate::broker::{AmqpCore, ConnectedAmqpBroker, CoreCell, Link};
 use crate::error::AmqpError;
 #[cfg(feature = "testing")]
 use crate::in_process;
-use crate::message::{AmqpMessage, Refused, fill, framed, keep, to_amqp_message};
+use crate::message::{AmqpMessage, Refused, fill, framed, keep, message_id_bytes, to_amqp_message};
 use crate::publish_step::AmqpPublishOptions;
+use crate::reply_link::{Registration, ReplyLink};
 use crate::sender_links::SenderLink;
 
 /// Publishes messages to `AMQP` addresses, one sender link per address, attached lazily on the
@@ -210,43 +212,71 @@ impl RequestReply for AmqpPublisher {
         let exchange = async {
             // The message is built before anything is attached, so one that cannot travel is
             // refused at once.
-            let mut message = to_amqp_message(msg, None).map_err(Refused::into_error)?;
-            // The sender first: a request to an address the broker refuses attaches no reply link.
-            let sender = core.sender_for(address).await?;
-            let link = core
-                .replies
-                .link(&core.conn, || core.link_name("reply"), &core.runtime)?;
-            let reply_to = link.address().await?;
-            // Registered before the request leaves, so no answer can be ahead of its entry, and
-            // with no await since the address, so what is over by now was never sent to.
-            let Some((mut answer, _registered)) = link.register(&correlation_id) else {
-                return Err(link.ended());
-            };
-            let properties = message.properties.get_or_insert_with(Properties::default);
-            properties.reply_to = Some(reply_to);
-            properties.correlation_id = Some(correlation_id.clone().into());
-            // A responder may name the request by either. A `message-id` of the caller's stays.
-            properties
-                .message_id
-                .get_or_insert_with(|| correlation_id.clone().into());
-
-            let sent = send_message(&sender, address, message);
+            let message = to_amqp_message(msg, None).map_err(Refused::into_error)?;
+            let mut outbound = prepare(core, address, message, correlation_id).await?;
+            let sent = send_message(&outbound.sender, address, outbound.message);
+            let answer = &mut outbound.answer;
             // The answer, or the link's end, can be ahead of the publish's outcome.
             let answered = tokio::select! {
                 biased;
-                answered = &mut answer => answered,
+                answered = &mut *answer => answered,
                 sent = sent => {
                     sent?;
                     answer.await
                 }
             };
-            answered.unwrap_or_else(|_| Err(link.ended()))
+            answered.unwrap_or_else(|_| Err(outbound.link.ended()))
         };
 
         tokio::time::timeout(timeout, exchange)
             .await
             .unwrap_or(Err(AmqpError::RequestTimeout))
     }
+}
+
+/// A request ready to be sent: its sender, the message as it travels, and its place on the reply
+/// link.
+struct Outbound {
+    sender: Arc<SenderLink>,
+    message: Message<Data>,
+    link: Arc<ReplyLink>,
+    answer: oneshot::Receiver<Result<AmqpMessage, AmqpError>>,
+    _registered: Registration,
+}
+
+/// Everything a request needs before it leaves. Nothing of the request is sent yet.
+async fn prepare(
+    core: &Arc<AmqpCore>,
+    address: &str,
+    mut message: Message<Data>,
+    correlation_id: String,
+) -> Result<Outbound, AmqpError> {
+    // The sender first: a request to an address the broker refuses attaches no reply link.
+    let sender = core.sender_for(address).await?;
+    let link = core
+        .replies
+        .link(&core.conn, || core.link_name("reply"), &core.runtime)?;
+    let reply_to = link.address().await?;
+    let properties = message.properties.get_or_insert_with(Properties::default);
+    properties.reply_to = Some(reply_to);
+    properties.correlation_id = Some(correlation_id.clone().into());
+    let callers_id = properties.message_id.as_ref().map(message_id_bytes);
+    // A responder may name the request by either. A `message-id` of the caller's stays.
+    properties
+        .message_id
+        .get_or_insert_with(|| correlation_id.clone().into());
+    // Registered before the request leaves, so no answer can be ahead of its entry, and with no
+    // await since the address, so what is over by now was never sent to.
+    let Some((answer, registered)) = link.register(correlation_id, callers_id) else {
+        return Err(link.ended());
+    };
+    Ok(Outbound {
+        sender,
+        message,
+        link,
+        answer,
+        _registered: registered,
+    })
 }
 
 /// The publish policy for [`AmqpPublisher`]: pure declaration, constructible anywhere, paired

@@ -14,17 +14,17 @@
 //! `AMQP_TEST_URL=amqp://artemis:artemis@127.0.0.1:5672 cargo test --all-features -- --test-threads=1`.
 
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use ruststream::Settle;
 #[cfg(feature = "testing")]
 use ruststream::testing::InProcess;
 use ruststream::{
-    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscriber,
+    Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, RequestReply, Subscriber,
 };
 use ruststream_amqp::{AmqpAddress, AmqpBroker, AmqpSubscriber, ConnectedAmqpBroker};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::live;
 use crate::live_lost_connection::{HELD, answer, connect};
@@ -241,4 +241,41 @@ async fn a_peer_that_never_ends_the_session_holds_neither_the_refusal_nor_the_sh
         .await
         .expect("the shutdown does not wait for a silent peer");
     shut_down.expect("shutdown succeeds");
+}
+
+/// A request in flight must not outlive the broker: shutting down ends the wait at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
+    let Some(url) = test_url() else { return };
+    let address = format!("it.shutdown.request.{}", std::process::id());
+    let connected = AmqpBroker::new(url)
+        .container_id(format!("shutdown-request-{}", std::process::id()))
+        .connect()
+        .await
+        .expect("broker connects");
+    let publisher = connected.publisher();
+    let asking = publisher.clone();
+    let request = tokio::spawn(async move {
+        let started = Instant::now();
+        let outcome = asking
+            .request(
+                OutgoingMessage::new(&address, b"ask".as_slice()),
+                Duration::from_secs(30),
+            )
+            .await;
+        (outcome.map(drop), started.elapsed())
+    });
+    sleep(Duration::from_millis(500)).await;
+    connected.shutdown().await.expect("shutdown succeeds");
+
+    let (outcome, waited) = request.await.expect("the request task joins");
+    eprintln!("live: waited {waited:?}, ended with {outcome:?}");
+    assert!(
+        waited < Duration::from_secs(5),
+        "waited {waited:?}, ended with {outcome:?}"
+    );
+    assert_eq!(
+        outcome.expect_err("nobody answers").to_string(),
+        "amqp receive error on '(dynamic)': the connection is shutting down"
+    );
 }

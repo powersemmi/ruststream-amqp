@@ -10,12 +10,19 @@
 
 #![cfg(feature = "testing")]
 
+use std::pin::pin;
 use std::time::Duration;
 
+use futures::{Stream, StreamExt};
 use ruststream::testing::{InProcess, TestApp};
-use ruststream::{Broker, Bytes, ConnectedBroker, OutgoingMessage};
+use ruststream::{
+    Broker, Bytes, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Settle, Subscriber,
+};
 use ruststream_amqp::prelude::*;
+use ruststream_amqp::{AmqpMessage, AmqpPublisher};
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep};
 
 /// The broker's address; the in-process mode dials nothing.
 const URL: &str = "amqp://broker.example.com:5672";
@@ -588,4 +595,135 @@ async fn a_url_connect_refuses_is_refused_in_process() {
             .expect_err("a URL the client cannot open must not connect");
         assert!(matches!(err, AmqpError::Connect(_)), "{url}: got {err}");
     }
+}
+
+// The same as against a server (`live_shutdown.rs`): the shutdown ends a waiting request at once,
+// and reports that the connection is shutting down.
+#[tokio::test(start_paused = true)]
+async fn a_request_waiting_for_its_reply_ends_when_the_broker_shuts_down() {
+    let connected = AmqpBroker::new(URL)
+        .connect_in_process()
+        .await
+        .expect("connect failed");
+    let asking = connected.publisher();
+    let request = tokio::spawn(async move {
+        let started = Instant::now();
+        let outcome = asking
+            .request(
+                OutgoingMessage::new("nobody", b"ask".as_slice()),
+                Duration::from_secs(30),
+            )
+            .await;
+        (outcome.map(drop), started.elapsed())
+    });
+    sleep(Duration::from_millis(500)).await;
+    connected.shutdown().await.expect("shutdown succeeds");
+
+    let (outcome, waited) = request.await.expect("the request task joins");
+    assert_eq!(
+        outcome.expect_err("nobody answers").to_string(),
+        "amqp receive error on '(dynamic)': the connection is shutting down"
+    );
+    assert!(waited < Duration::from_secs(5), "waited {waited:?}");
+}
+
+/// A delivery as a subscription hands it out.
+type Delivered = Result<AmqpMessage, AmqpError>;
+
+/// Sends a request under the caller's `message-id` and returns the wait, to be joined.
+fn ask_as(
+    publisher: AmqpPublisher,
+    message_id: &'static str,
+    wait: Duration,
+) -> JoinHandle<Result<Vec<u8>, String>> {
+    tokio::spawn(async move {
+        let mut headers = HeaderMap::new();
+        headers.insert("message-id", message_id);
+        publisher
+            .request(
+                OutgoingMessage::new("asks", b"ping".as_slice()).with_headers(headers),
+                wait,
+            )
+            .await
+            .map(|reply| reply.payload().to_vec())
+            .map_err(|error| error.to_string())
+    })
+}
+
+/// The reply address the next request on `requests` names.
+async fn reply_address(requests: &mut (impl Stream<Item = Delivered> + Unpin)) -> String {
+    let request = requests
+        .next()
+        .await
+        .expect("the stream is open")
+        .expect("the delivery is ok");
+    let address = request
+        .headers()
+        .reply_to()
+        .expect("the request names a reply address")
+        .to_owned();
+    request.ack().await.expect("ack succeeds");
+    address
+}
+
+/// Answers the request that waits at `reply_to`, correlated by `correlation_id`.
+async fn respond(publisher: &AmqpPublisher, reply_to: &str, correlation_id: &'static str) {
+    let mut headers = HeaderMap::new();
+    headers.insert("correlation-id", correlation_id);
+    publisher
+        .publish(
+            OutgoingMessage::new(reply_to, b"pong".as_slice()).with_headers(headers),
+            None,
+        )
+        .await
+        .expect("the reply is published");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_response_correlated_by_the_callers_message_id_reaches_the_request() {
+    let connected = AmqpBroker::new(URL)
+        .connect_in_process()
+        .await
+        .expect("connect failed");
+    let mut subscriber = connected
+        .subscribe_address(AmqpAddress::queue("asks"))
+        .await
+        .expect("subscription opens");
+    let mut requests = pin!(subscriber.stream());
+    let publisher = connected.publisher();
+
+    let asked = ask_as(publisher.clone(), "order-42", Duration::from_secs(5));
+    let reply_to = reply_address(&mut requests).await;
+    respond(&publisher, &reply_to, "order-42").await;
+
+    assert_eq!(asked.await.expect("joins"), Ok(b"pong".to_vec()));
+}
+
+/// Of two waiting requests with one `message-id` the first owns it, as on a server, where both
+/// wait at one reply address.
+#[tokio::test(start_paused = true)]
+async fn the_first_of_two_requests_with_one_message_id_owns_it() {
+    let connected = AmqpBroker::new(URL)
+        .connect_in_process()
+        .await
+        .expect("connect failed");
+    let mut subscriber = connected
+        .subscribe_address(AmqpAddress::queue("asks"))
+        .await
+        .expect("subscription opens");
+    let mut requests = pin!(subscriber.stream());
+    let publisher = connected.publisher();
+
+    let first = ask_as(publisher.clone(), "order-42", Duration::from_secs(30));
+    let first_at = reply_address(&mut requests).await;
+    let second = ask_as(publisher.clone(), "order-42", Duration::from_secs(1));
+    let second_at = reply_address(&mut requests).await;
+    respond(&publisher, &second_at, "order-42").await;
+
+    assert_eq!(
+        second.await.expect("joins"),
+        Err(AmqpError::RequestTimeout.to_string())
+    );
+    respond(&publisher, &first_at, "order-42").await;
+    assert_eq!(first.await.expect("joins"), Ok(b"pong".to_vec()));
 }
