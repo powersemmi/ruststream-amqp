@@ -41,6 +41,11 @@ use crate::sender_links::SenderLink;
 /// A publish waits for the peer's disposition, and anything but `accepted` returns
 /// [`AmqpError::PublishNotAccepted`], so a refusal never passes as sent.
 ///
+/// # Cancel safety
+///
+/// A dropped publish may still arrive, whatever its size, so publishing the message again may
+/// deliver it twice.
+///
 /// # Examples
 ///
 /// A handler body reaches this publisher through a slot the mount site pairs with
