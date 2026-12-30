@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::future::{Future, ready};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -320,12 +321,14 @@ impl Requester for AmqpRequester {
         // The id twice, as `correlation-id` and `message-id`, and the two section headers.
         let size = size + 2 * correlation_id.len() + 64;
         let message = to_amqp_message(msg, None).map_err(Refused::into_error)?;
-        let outbound = before(until, prepare(core, address, message, correlation_id))
-            .await
-            .ok_or_else(|| {
-                warn_out_of_time(NOT_SENT, address, timeout, until);
-                AmqpError::RequestTimeout
-            })??;
+        let outbound = {
+            let preparing = pin!(prepare(core, address, message, correlation_id));
+            before(until, preparing).await
+        }
+        .ok_or_else(|| {
+            warn_out_of_time(NOT_SENT, address, timeout, until);
+            AmqpError::RequestTimeout
+        })??;
         let Outbound {
             sender,
             message,
@@ -341,13 +344,17 @@ impl Requester for AmqpRequester {
                 .map_or(0, String::len);
 
         let mut stage = Stage::Waiting;
-        let sending = sender.send(address, async |sender| {
-            stage = Stage::Handing;
-            let outcome = sender.send_batchable(message).await?;
-            stage = Stage::Sent;
-            Ok(async move { Ok(outcome.await?) })
-        });
-        let confirmed = match before(until, sending).await {
+        // A block of its own: the send is dropped before `stage` is read.
+        let sent = {
+            let sending = pin!(sender.send(address, async |sender| {
+                stage = Stage::Handing;
+                let outcome = sender.send_batchable(message).await?;
+                stage = Stage::Sent;
+                Ok(async move { Ok(outcome.await?) })
+            }));
+            before(until, sending).await
+        };
+        let confirmed = match sent {
             Some(outcome) => {
                 accepted(outcome?, address)?;
                 true
@@ -377,7 +384,9 @@ impl Requester for AmqpRequester {
 }
 
 /// What `future` gives, unless `until` comes first.
-async fn before<F: Future>(until: Option<Instant>, future: F) -> Option<F::Output> {
+///
+/// The future is pinned by the caller: taken by value it would be held twice in this one.
+async fn before<F: Future>(until: Option<Instant>, future: Pin<&mut F>) -> Option<F::Output> {
     match until {
         Some(until) => timeout_at(until, future).await.ok(),
         None => Some(future.await),
@@ -531,7 +540,11 @@ impl PendingResponse for AmqpPendingResponse {
             let arrived = self.awaited.arrived().ok_or(NoResponse::TimedOut)?;
             return arrived.map_err(NoResponse::Failed);
         }
-        let Some(answered) = before(self.until, self.awaited.answer()).await else {
+        let answered = {
+            let answer = pin!(self.awaited.answer());
+            before(self.until, answer).await
+        };
+        let Some(answered) = answered else {
             warn_out_of_time(NO_RESPONSE, &self.address, self.timeout, self.until);
             return Err(NoResponse::TimedOut);
         };
