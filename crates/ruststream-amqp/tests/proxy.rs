@@ -383,6 +383,14 @@ impl Proxy {
         self.shared.until(|seen| seen.held_end.is_some()).await;
     }
 
+    /// Resolves once the broker has sent an answer to an attach or an end of a session that is
+    /// held: whichever of the two it gave.
+    pub(crate) async fn answer_held(&self) {
+        self.shared
+            .until(|seen| seen.held_outcome.is_some() || seen.held_end.is_some())
+            .await;
+    }
+
     /// Sends the client the end held.
     pub(crate) fn release_end(&self) {
         let mut seen = self.shared.seen();
@@ -565,7 +573,8 @@ async fn read(
     shared: Arc<Shared>,
     from_client: bool,
 ) {
-    while let Some(frame) = frame(&mut from).await {
+    while let Some(mut frame) = frame(&mut from).await {
+        pair(&mut frame, from_client);
         let forwarded = if from_client {
             // Noted and queued under one lock: a test that has seen a frame of the client's then
             // speaks to the broker after it, never ahead of it.
@@ -770,6 +779,26 @@ fn first_uint(field: &[u8]) -> Option<u32> {
         [0x70, a, b, c, d, ..] => Some(u32::from_be_bytes([*a, *b, *c, *d])),
         _ => None,
     }
+}
+
+/// Gives two links of the client's one name towards the broker, and their own names back towards
+/// the client. A management on `AMQP` is a sender and a receiver of one name on one session, which
+/// the client refuses to attach: here it names them `paired.s` and `paired.r`.
+fn pair(frame: &mut [u8], from_client: bool) {
+    const PAIR: &[u8] = b"paired.";
+    let Some((_, ATTACH, fields)) = performative(frame) else {
+        return;
+    };
+    let receiver = attach(fields).map(|(_, receiver)| receiver);
+    let Some(at) = frame.windows(PAIR.len()).position(|bytes| bytes == PAIR) else {
+        return;
+    };
+    // The broker's attach has the role opposite to the client's link.
+    frame[at + PAIR.len()] = match (from_client, receiver) {
+        (true, _) => b'p',
+        (false, Some(true)) => b's',
+        (false, _) => b'r',
+    };
 }
 
 /// The handle and the role (`true` for a receiver) of an attach's fields: name, handle, role.
