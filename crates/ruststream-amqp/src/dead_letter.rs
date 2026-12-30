@@ -14,7 +14,7 @@ use fe2o3_amqp::link::receiver::CreditMode;
 use fe2o3_amqp::link::{ReceiverAttachError, SessionStopReason};
 use fe2o3_amqp::session::BeginError;
 use fe2o3_amqp::{Receiver, Session};
-use fe2o3_amqp_types::definitions::{AmqpError as Condition, ErrorCondition};
+use fe2o3_amqp_types::definitions::{AmqpError as Condition, ErrorCondition, ReceiverSettleMode};
 use fe2o3_amqp_types::messaging::Source;
 use fe2o3_amqp_types::primitives::{Array, Symbol};
 use tokio::sync::{Mutex, oneshot, watch};
@@ -26,22 +26,13 @@ use crate::error::AmqpError;
 /// The lock that gives the publishes to one address their turn while no sender link is attached.
 pub(crate) type Turns = Arc<Mutex<()>>;
 
-/// How the addresses of `RabbitMQ` begin. It creates none on demand, so there is nothing to ask
-/// for, and the ask would do harm: a queue declared `auto_delete` that nobody has read yet goes,
-/// with all it holds, when the receiver that asked detaches.
-const RABBITMQ: [&str; 2] = ["/queues/", "/exchanges/"];
-
 /// The dead-letter destinations the registrations on one connection declared, each with its turns.
 #[derive(Debug, Default)]
 pub(crate) struct DeadLetters(StdMutex<HashMap<String, Turns>>);
 
 impl DeadLetters {
-    /// Registers `address`, unless it is one of `RabbitMQ`'s. One declared again keeps its lock,
-    /// which a publish may hold.
+    /// Registers `address`. One declared again keeps its lock, which a publish may hold.
     pub(crate) fn expect(&self, address: &str) {
-        if RABBITMQ.iter().any(|prefix| address.starts_with(prefix)) {
-            return;
-        }
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -157,11 +148,14 @@ async fn hold_receiver(ask: Ask) {
     };
     let mut source = Source::builder().address(address).build();
     source.capabilities = Some(Array::from(vec![Symbol::from("queue")]));
-    // No credit is ever given, so the receiver takes no message.
+    // No credit is ever given, so the receiver takes no message. `RabbitMQ` refuses the `Second`
+    // settle mode before it touches the queue; a receiver it accepted would, on leaving, take an
+    // `auto_delete` queue with it. `Artemis` accepts it.
     let attached = tokio::select! {
         attached = Receiver::builder()
             .name(link)
             .source(source)
+            .receiver_settle_mode(ReceiverSettleMode::Second)
             .credit_mode(CreditMode::Manual)
             .attach(&mut session) => Some(attached),
         () = stopped(&mut guard.stop) => None,
