@@ -17,6 +17,7 @@ A handler binds its slot as `Out<impl TransactionalPublisher>`, and the mount si
 Each publish after it is posted under that transaction and waits for the broker's outcome, as a plain publish does.
 `commit` makes every posted message visible at once; `abort` discards them.
 A publish with no transaction open goes out at once.
+A post dropped inside a transaction before it returns may be part of the commit.
 
 The handle holds one transaction at a time.
 A second `begin_transaction` while one is open fails and leaves the open one untouched.

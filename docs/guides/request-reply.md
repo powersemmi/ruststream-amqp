@@ -65,18 +65,21 @@ Each replica of the pricing service is one more consumer of it, and each request
 </Tabs>
 
 `price_order` reads orders and asks for each price on `prices.quote`.
-The `Pricing` slot is bounded `Out<impl RequestReply, _>`: the body says it needs request-reply and names no broker.
-The app pairs the slot with the plain `Publish` policy, whose publisher, [`AmqpPublisher`](../components/publishing/index.md), carries request-reply.
-[`request`](../components/request-reply/index.md) names a private reply address in `reply-to`, one for all requests of the connection, kept until shutdown.
-It publishes the question with `reply-to` and `correlation-id` set and resolves with the first matching answer.
+The `Pricing` slot is bounded `Out<impl Requester, _>`: the body says it needs request-reply and names no broker.
+The app pairs the slot with the [`Request`](../components/request-reply/index.md) policy, with `PRICING_TIMEOUT` as the time of every request.
+`Ask` names the address and the response in `#[outgoing(name = "prices.quote", response = Price)]`, so the body sends it with `.message(&ask).request().response()` and gets a `Price` back.
+The request carries a private reply address in `reply-to`, one for all requests of the connection, and a fresh `correlation-id`, and the first response with that id resolves it.
 ActiveMQ Artemis and RabbitMQ back that address with a temporary queue.
 RabbitMQ gives one from 4.1 on, to a user with the right to create queues.
 RabbitMQ 4.0 gives none, and a request returns `AmqpError::Attach`.
-The question is a raw message, so the body encodes it and decodes the answer itself, here with `serde_json`.
 The order's reply, `Priced`, goes out once the price is known.
 
-A request nobody answers fails after its timeout, two seconds here, with [`AmqpError::RequestTimeout`](../components/broker/errors.md).
-[`retry_after`](../components/settlement/retry-after.md) then brings the order back after 30 seconds, and it asks again.
+A request waits two seconds here, and without that setting 10 seconds; the time starts with the sending.
+A request that runs out of time before it is sent never arrives.
+After `RequestError::Failed` or `RequestError::TimedOut` the request may have been carried out, so asking again may ask twice.
+Asking for a price twice changes nothing, so after each of these errors `price_order` asks again: [`retry_after`](../components/settlement/retry-after.md) brings the order back after 30 seconds.
+A request that does work on the other side is safe to repeat only when doing it twice is.
+An answer that does not decode drops the order, since asking again brings the same one.
 The delayed copy waits in the memory of the process, so a crash during the pause loses the retry.
 The rejected original stays where the broker puts it, on ActiveMQ Artemis in `DLQ` by default.
 
@@ -101,9 +104,10 @@ After the tenth attempt the order goes to `orders.dead`, where `on_dead_letter` 
 </TabItem>
 </Tabs>
 
-Both slots take the plain `Publish` policy: one publishes answers, the other asks questions.
+The `Answers` slot takes the plain `Publish` policy, which sends messages that expect no response.
+The `Pricing` slot takes `Request`.
 A request that starts a conversation has no delivery to answer.
-It runs from a startup hook, a step of the mount chain before the `include`s: `b.after_startup(Publish, ..).include(..)`, with `request` on the publisher the hook is handed.
+It runs from a startup hook, a step of the mount chain before the `include`s: `b.after_startup(Request::default(), ..).include(..)`, with `.request()` on the requester the hook is handed.
 
 The tests in the example file run both halves in one app in process.
-The in-process broker routes a request to the app's own responder, matches the answer by its correlation id, and times a silent responder out.
+The in-process broker routes a request to the app's own responder, matches the response by its correlation id, and times a silent responder out.

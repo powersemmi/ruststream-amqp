@@ -1,9 +1,10 @@
 //! The imports a service on `AMQP` 1.0 writes every time, in one glob.
 //!
 //! The broker, its authentication profile and (with a TLS feature) its TLS settings, the address
-//! descriptor and its delivery guarantee, the crate's error, the publish policies, the capability
-//! traits [`RequestReply`] and (with the `transaction` feature) `TransactionalPublisher`, and the
-//! framework's own prelude.
+//! descriptor and its delivery guarantee, the crate's error, the publish and request policies,
+//! the capability trait `TransactionalPublisher` (with the `transaction` feature), [`RequestReply`]
+//! (the core's deprecated request trait), and the framework's own prelude, which brings
+//! [`Requester`].
 //! [`Partitioned`](ruststream::Partitioned) stays out, though [`AmqpMessage`](crate::AmqpMessage)
 //! implements it: in scope it makes `msg.partition_key()` ambiguous with the method of the same
 //! name on `IncomingMessage`, so a service that reads partition keys imports it itself. Two broker
@@ -15,7 +16,7 @@
 //!
 //! A handler body names capabilities, and imports `ruststream::prelude::*` alone: a slot is bound
 //! with the broker capability trait the body needs (`Out<impl Publisher>`,
-//! `Out<impl TransactionalPublisher>`, `Out<impl RequestReply>`), and the concrete publisher
+//! `Out<impl TransactionalPublisher>`, `Out<impl Requester>`), and the concrete publisher
 //! arrives from the mount site. A routes file names policies, and imports this glob, where they
 //! arrive with the broker prefix stripped:
 //!
@@ -23,11 +24,13 @@
 //! |---|---|
 //! | [`AmqpPublish`] | [`Publish`] |
 //! | `AmqpTransactionalPublish` (feature `transaction`) | `TransactionalPublish` |
+//! | [`AmqpRequest`] | [`Request`] |
 //!
 //! A mount site therefore reads `b.include(handler).out_reply(Publish)` on every broker, and
 //! moving a service between brokers is a change of one import rather than of every include site.
-//! The two vocabularies never share a name: a policy ends in `Publish`, and the capability trait
-//! of its live form ends in `Publisher`. The prefixed originals stay exported here as well, for a
+//! The two vocabularies never share a name: a policy is named for the action (`Publish`,
+//! `Request`), and the capability trait of its live form for the actor (`Publisher`,
+//! `Requester`). The prefixed originals stay exported here as well, for a
 //! file that globs two broker preludes and has to say which `Publish` it means.
 //!
 //! # Examples

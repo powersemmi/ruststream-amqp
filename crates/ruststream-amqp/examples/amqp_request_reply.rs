@@ -8,32 +8,32 @@
 //! cargo run --example amqp_request_reply -- run
 //! ```
 
-// `RequestReply` is deprecated in the core and served by this crate.
-#![allow(deprecated)]
-
 use std::error::Error;
 use std::io;
 use std::iter;
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream_amqp::prelude::*;
 use serde::{Deserialize, Serialize};
 
 // --8<-- [start:responder]
-/// The request payload: a name, not a serialized value, so it rides the byte lane and no codec
-/// ever sees it.
-#[derive(Deserialized)]
-struct Who<'a>(&'a [u8]);
+/// Whom to greet, and the `Greeting` the request is answered with.
+#[derive(Debug, PartialEq, Deserialize, Serialize, Outgoing)]
+#[outgoing(name = "greeter", response = Greeting)]
+struct Greet {
+    name: String,
+}
 
-/// The reply the responder builds itself. It carries its own bytes and names no destination, so
-/// the call site says where it goes, which is what a per-request reply address needs.
-#[derive(Outgoing, Serialized)]
-struct Greeting(Vec<u8>);
+/// The answer. It names no destination, because each goes where its request asked.
+#[derive(Debug, PartialEq, Deserialize, Serialize, Outgoing)]
+struct Greeting {
+    text: String,
+}
 
 #[subscriber(AmqpAddress::queue("greeter"))]
 async fn greet(
-    who: &Who<'_>,
+    ask: &Greet,
     ctx: &mut Context<'_, AmqpContext>,
     Ctx(correlation): Ctx<ReplyCorrelation>,
     Out(out): Out<impl Publisher<Options = AmqpPublishOptions>>,
@@ -43,9 +43,10 @@ async fn greet(
         return HandlerOutcome::drop();
     };
 
-    let name = String::from_utf8_lossy(who.0);
-    tracing::info!(%name, %reply_to, "greeting");
-    let greeting = Greeting(format!("hello, {name}").into_bytes());
+    tracing::info!(%ask.name, %reply_to, "greeting");
+    let greeting = Greeting {
+        text: format!("hello, {}", ask.name),
+    };
     let sent = out
         .message(&greeting)
         .to(reply_to)
@@ -78,15 +79,21 @@ struct Visitor {
 
 // --8<-- [start:request]
 #[subscriber(AmqpAddress::queue("visitors"))]
-async fn welcome(visitor: &Visitor, Out(greeter): Out<impl RequestReply>) -> HandlerOutcome {
-    let request = OutgoingMessage::new("greeter", visitor.name.as_bytes());
-    match greeter.request(request, Duration::from_secs(5)).await {
-        Ok(reply) => {
-            let greeting = String::from_utf8_lossy(reply.payload());
-            tracing::info!(%greeting, "visitor welcomed");
+async fn welcome(visitor: &Visitor, Out(greeter): Out<impl Requester>) -> HandlerOutcome {
+    let ask = Greet {
+        name: visitor.name.clone(),
+    };
+    match greeter.message(&ask).request().response().await {
+        Ok(greeting) => {
+            tracing::info!(%greeting.text, "visitor welcomed");
             HandlerOutcome::ack()
         }
-        // `RequestTimeout` when nothing answered in time; the visitor comes back for another try.
+        // The greeter's answer is not a greeting, and asking again brings the same one.
+        Err(error @ RequestError::Decode(_)) => {
+            tracing::error!(%error, visitor = %visitor.name, "the greeter's answer dropped");
+            HandlerOutcome::drop()
+        }
+        // No answer: the visitor comes back for another try.
         Err(error) => {
             tracing::warn!(%error, visitor = %visitor.name, "the greeter did not answer");
             HandlerOutcome::retry()
@@ -103,14 +110,18 @@ fn app() -> impl App {
         |b| {
             // A request that opens a conversation has no delivery to answer, so it runs once the
             // subscriptions are open.
-            b.after_startup(Publish, async move |publisher| -> io::Result<()> {
-                let request = OutgoingMessage::new("greeter", b"world".as_slice());
-                let reply = publisher
-                    .request(request, Duration::from_secs(5))
+            b.after_startup(Request::default(), async move |greeter| -> io::Result<()> {
+                let ask = Greet {
+                    name: "world".to_owned(),
+                };
+                let greeting = greeter
+                    .message(&ask)
+                    .timeout(Duration::from_secs(5))
+                    .request()
+                    .response()
                     .await
                     .map_err(io::Error::other)?;
-                let greeting = String::from_utf8_lossy(reply.payload());
-                tracing::info!(%greeting, "the greeter is up");
+                tracing::info!(%greeting.text, "the greeter is up");
                 Ok(())
             })
             // A failed reply is retried as a copy of the request, five deliveries at most,
@@ -119,7 +130,10 @@ fn app() -> impl App {
             .max_attempts(nonzero!(5u32))
             .out(DefaultSlot, Publish)
             .include(welcome)
-            .out(DefaultSlot, Publish)
+            .out(
+                DefaultSlot,
+                Request::default().timeout(Duration::from_secs(5)),
+            )
         },
     )
 }
@@ -132,11 +146,7 @@ mod tests {
     use ruststream::testing::TestApp;
     use ruststream_amqp::prelude::*;
 
-    use super::{Visitor, app};
-
-    /// A name on the byte lane, as a requester sends it.
-    #[derive(Outgoing, Serialized)]
-    struct Name(Vec<u8>);
+    use super::{Greet, Greeting, Visitor, app};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_startup_request_is_answered() -> Result<(), Box<dyn Error>> {
@@ -148,7 +158,9 @@ mod tests {
         tb.broker::<AmqpBroker>()
             .subscriber("greeter")
             .assert_called_once()
-            .with_raw(b"world")
+            .with(&Greet {
+                name: "world".to_owned(),
+            })
             .settled(HandlerOutcome::ack());
         tb.shutdown().await?;
         Ok(())
@@ -172,7 +184,9 @@ mod tests {
         tb.broker::<AmqpBroker>()
             .subscriber("greeter")
             .assert_called(2)
-            .with_raw(b"ada");
+            .with(&Greet {
+                name: "ada".to_owned(),
+            });
         tb.shutdown().await?;
         Ok(())
     }
@@ -184,16 +198,19 @@ mod tests {
         headers.insert("reply-to", "replies.ada");
         headers.insert("correlation-id", "request-1");
         tb.broker::<AmqpBroker>()
-            .message(&Name(b"ada".to_vec()))
-            .to("greeter")
+            .message(&Greet {
+                name: "ada".to_owned(),
+            })
             .with_headers(headers)
             .publish()
             .await?;
 
         tb.broker::<AmqpBroker>()
-            .published::<()>("replies.ada")
+            .published::<Greeting>("replies.ada")
             .assert_called_once()
-            .with_raw(b"hello, ada")
+            .with(&Greeting {
+                text: "hello, ada".to_owned(),
+            })
             .with_header("correlation-id", "request-1");
         tb.shutdown().await?;
         Ok(())

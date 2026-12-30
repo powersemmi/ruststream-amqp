@@ -131,7 +131,7 @@ cargo test
 | `accept`, `modify`, `reject` | исход обработчика: `ack`, `retry`, `drop` ([Подтверждение и гарантии доставки](acknowledgement.md)) |
 | `auto_accept(true)` | [`SettleMode::AtMostOnce`](../components/settlement/settle.md) |
 | `Sender::attach` и `send` | ответ или параметр `Out`, отправленный через политику [`Publish`](../components/publishing/index.md) |
-| динамический получатель для ответов | [`request`](../components/request-reply/index.md) ([Запросы и ответы](request-reply.md)) |
+| динамический получатель для ответов | [`.request()`](../components/request-reply/index.md) ([Запросы и ответы](request-reply.md)) |
 | `Controller` и `Transaction::declare` | [`TransactionalPublish`](../components/transactions/index.md) ([Публикация «всё или ничего»](transactions.md)) |
 
 Сервису, который работает с RabbitMQ по AMQP 0.9.1, нужен [ruststream-lapin](https://powersemmi.github.io/ruststream-lapin/). У двух протоколов общие порт и схема `amqp://`, но это разные протоколы.
