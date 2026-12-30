@@ -250,12 +250,19 @@ impl Requester for AmqpRequester {
     ///
     /// The time of the request (`timeout`, or the policy's) starts here, so it covers attaching
     /// the links and waiting for the link's credit. A request the client had not sent whole by
-    /// then ends in [`AmqpError::RequestTimeout`], whatever its size. One it had sent before the
-    /// server confirmed it is returned as sent: the server may have it, and sending it again
-    /// could deliver it twice. Its wait ends at once, with the response if it has come. Both are
-    /// logged as a warning of the target `ruststream_amqp`.
+    /// then ends in [`AmqpError::RequestTimeout`], whatever its size. Running out of time, before
+    /// or after the request is sent, is logged as a warning of the target `ruststream_amqp`.
+    ///
+    /// Once the client has sent the request, only the server's refusal makes it an error. When
+    /// the time runs out, or the connection, the session or the link is lost, before the server
+    /// confirms it, the request is returned as sent: the server may have it, and sending it again
+    /// could deliver it twice. Its wait ends at once, with the response if it has come, and with
+    /// the reason otherwise.
     ///
     /// # Errors
+    ///
+    /// An error means the request was not carried to anybody: it was not sent whole, or the
+    /// server refused it.
     ///
     /// Returns [`AmqpError::InvalidRequest`] when `msg` carries a `correlation-id` or `reply-to`
     /// of its own; [`AmqpError::RequestTimeout`] when the time ran out before the request was
@@ -321,18 +328,22 @@ impl Requester for AmqpRequester {
             }));
             before(until, sending).await
         };
-        let confirmed = match sent {
-            Some(outcome) => {
-                accepted(outcome?, address)?;
-                true
+        // Once the client has the whole request, only the server's own outcome says it did not
+        // arrive.
+        let over = match sent {
+            Some(Ok(outcome)) => {
+                accepted(outcome, address)?;
+                None
             }
+            Some(Err(reason)) if handed_over => Some(NoResponse::Failed(reason)),
+            Some(Err(reason)) => return Err(reason),
             None if !handed_over => {
                 warn_out_of_time(NOT_SENT, address, timeout, until);
                 return Err(AmqpError::RequestTimeout);
             }
             None => {
                 warn_out_of_time(UNCONFIRMED, address, timeout, until);
-                false
+                Some(NoResponse::TimedOut)
             }
         };
         let awaited = Awaited::Server {
@@ -342,7 +353,7 @@ impl Requester for AmqpRequester {
         };
         let shared = Arc::clone(sender.address());
         let mut pending = AmqpPendingResponse::new(awaited, shared, timeout, until);
-        pending.confirmed = confirmed;
+        pending.over = over;
         Ok(pending)
     }
 }
@@ -461,8 +472,8 @@ pub struct AmqpPendingResponse {
     address: Arc<str>,
     timeout: Duration,
     until: Option<Instant>,
-    /// Whether the server accepted the request. One it has not is over.
-    confirmed: bool,
+    /// Why the wait is over already, for a request the server did not confirm.
+    over: Option<NoResponse<AmqpError>>,
 }
 
 impl AmqpPendingResponse {
@@ -477,7 +488,7 @@ impl AmqpPendingResponse {
             address,
             timeout,
             until,
-            confirmed: true,
+            over: None,
         }
     }
 }
@@ -499,10 +510,13 @@ impl PendingResponse for AmqpPendingResponse {
     /// warning of the target `ruststream_amqp`. A response that is already here is returned even
     /// past that time.
     async fn wait(mut self) -> Result<AmqpMessage, NoResponse<AmqpError>> {
-        if !self.confirmed {
-            // Said once already, when the time ran out.
-            let arrived = self.awaited.arrived().ok_or(NoResponse::TimedOut)?;
-            return arrived.map_err(NoResponse::Failed);
+        if let Some(over) = self.over.take() {
+            // A time that ran out was logged when it did.
+            return match (over, self.awaited.arrived()) {
+                (NoResponse::TimedOut, Some(answered)) => answered.map_err(NoResponse::Failed),
+                (_, Some(Ok(response))) => Ok(response),
+                (over, _) => Err(over),
+            };
         }
         let answered = {
             let answer = pin!(self.awaited.answer());
@@ -516,7 +530,7 @@ impl PendingResponse for AmqpPendingResponse {
     }
 
     fn time_left(&self) -> Duration {
-        if !self.confirmed {
+        if self.over.is_some() {
             return Duration::ZERO;
         }
         self.until.map_or(Duration::MAX, |until| {
