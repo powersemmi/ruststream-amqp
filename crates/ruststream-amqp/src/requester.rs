@@ -30,11 +30,6 @@ use crate::reply_link::{Registration, ReplyLink};
 /// How long a request waits when neither the policy nor the call says.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A message of at most this many encoded bytes travels as one transfer on any connection: the
-/// smallest frame `AMQP` allows is 512 bytes, of which the frame header and the transfer take the
-/// rest.
-const ONE_TRANSFER: usize = 400;
-
 const NOT_SENT: &str = "the request was not sent in time";
 const UNCONFIRMED: &str = "the server did not confirm the request in time; it may have arrived";
 const NO_RESPONSE: &str = "no response to the request came in time";
@@ -248,28 +243,17 @@ impl Publisher for AmqpRequester {
     }
 }
 
-/// How far a request has got on its way out.
-#[derive(Clone, Copy)]
-enum Stage {
-    /// The client has not been handed the message.
-    Waiting,
-    /// The client has it, and it has not said that the message left.
-    Handing,
-    /// The message left; the server has not said what it did with it.
-    Sent,
-}
-
 impl Requester for AmqpRequester {
     type Pending = AmqpPendingResponse;
 
     /// Sends `msg` to the address it names and returns once the server has accepted it.
     ///
     /// The time of the request (`timeout`, or the policy's) starts here, so it covers attaching
-    /// the links and waiting for the link's credit. A request the client had not sent by then
-    /// ends in [`AmqpError::RequestTimeout`]. One it had sent, or may have, before the server
-    /// confirmed it is returned as sent: the server may have it, and sending it again could
-    /// deliver it twice. Its wait ends at once, with the response if it has come. Both are logged
-    /// as a warning of the target `ruststream_amqp`.
+    /// the links and waiting for the link's credit. A request the client had not sent whole by
+    /// then ends in [`AmqpError::RequestTimeout`], whatever its size. One it had sent before the
+    /// server confirmed it is returned as sent: the server may have it, and sending it again
+    /// could deliver it twice. Its wait ends at once, with the response if it has come. Both are
+    /// logged as a warning of the target `ruststream_amqp`.
     ///
     /// # Errors
     ///
@@ -309,17 +293,7 @@ impl Requester for AmqpRequester {
         };
 
         let address = msg.name();
-        // The bytes the headers and the body take, at most, without the properties set below.
-        let size = msg
-            .headers()
-            .iter()
-            .map(|(name, value)| name.len() + value.len() + 16)
-            .sum::<usize>()
-            + msg.payload().len()
-            + address.len();
         let correlation_id = core.correlation_id();
-        // The id twice, as `correlation-id` and `message-id`, and the two section headers.
-        let size = size + 2 * correlation_id.len() + 64;
         let message = to_amqp_message(msg, None).map_err(Refused::into_error)?;
         let outbound = {
             let preparing = pin!(prepare(core, address, message, correlation_id));
@@ -336,20 +310,13 @@ impl Requester for AmqpRequester {
             answer,
             registered,
         } = outbound;
-        let size = size
-            + message
-                .properties
-                .as_ref()
-                .and_then(|p| p.reply_to.as_ref())
-                .map_or(0, String::len);
-
-        let mut stage = Stage::Waiting;
-        // A block of its own: the send is dropped before `stage` is read.
+        // Set once the client has the whole request: a send dropped before that never arrives.
+        let mut handed_over = false;
+        // A block of its own: the send is dropped before `handed_over` is read.
         let sent = {
             let sending = pin!(sender.send(address, async |sender| {
-                stage = Stage::Handing;
                 let outcome = sender.send_batchable(message).await?;
-                stage = Stage::Sent;
+                handed_over = true;
                 Ok(async move { Ok(outcome.await?) })
             }));
             before(until, sending).await
@@ -359,10 +326,7 @@ impl Requester for AmqpRequester {
                 accepted(outcome?, address)?;
                 true
             }
-            // A transfer of one frame that the client still holds has not left.
-            None if matches!(stage, Stage::Waiting)
-                || (matches!(stage, Stage::Handing) && size <= ONE_TRANSFER) =>
-            {
+            None if !handed_over => {
                 warn_out_of_time(NOT_SENT, address, timeout, until);
                 return Err(AmqpError::RequestTimeout);
             }

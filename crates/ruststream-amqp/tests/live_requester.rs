@@ -183,11 +183,11 @@ async fn a_detached_reply_link_ends_a_sent_request_and_the_next_one_is_answered(
 }
 
 /// What a request that was never sent looks like, and the one warning it leaves.
-async fn not_sent(requester: &AmqpRequester, address: &str) {
+async fn not_sent(requester: &AmqpRequester, address: &str, body: &[u8]) {
     let warnings = Warnings::default();
     let _set = tracing::subscriber::set_default(warnings.clone());
     let started = Instant::now();
-    let asked = ask(requester, address, b"ask", SHORT).await;
+    let asked = ask(requester, address, body, SHORT).await;
     assert!(
         matches!(asked, Err(AmqpError::RequestTimeout)),
         "{:?}",
@@ -213,7 +213,7 @@ async fn a_request_whose_sender_link_is_never_attached_is_not_sent() {
         return;
     };
     proxy.withhold_attaches();
-    not_sent(&requester, &address).await;
+    not_sent(&requester, &address, b"ask").await;
     proxy.cut();
     drop(connected.shutdown().await);
 }
@@ -229,7 +229,7 @@ async fn a_request_whose_reply_link_is_never_attached_is_not_sent() {
         .await
         .expect("published");
     proxy.withhold_attaches();
-    not_sent(&requester, &address).await;
+    not_sent(&requester, &address, b"ask").await;
     proxy.cut();
     drop(connected.shutdown().await);
 }
@@ -240,37 +240,21 @@ async fn a_request_the_link_has_no_credit_for_is_not_sent() {
         return;
     };
     proxy.withhold_flows();
-    not_sent(&requester, &address).await;
+    not_sent(&requester, &address, b"ask").await;
     proxy.cut();
     drop(connected.shutdown().await);
 }
 
-/// A message that may travel in several transfers: whether a part of it has left cannot be told,
-/// so it is not reported as not sent.
+/// A request larger than one frame, so of several transfers, that the client still holds never
+/// arrives either.
 #[tokio::test]
-async fn a_large_request_the_client_holds_may_have_arrived() {
+async fn a_large_request_the_client_holds_is_not_sent() {
     let Some((proxy, connected, requester, address)) = behind_a_proxy("large").await else {
         return;
     };
     proxy.withhold_flows();
-    let warnings = Warnings::default();
-    let _set = tracing::subscriber::set_default(warnings.clone());
-
-    let sent = ask(&requester, &address, &[7; 2048], SHORT)
-        .await
-        .expect("it may have arrived");
-    assert_eq!(sent.time_left(), Duration::ZERO);
-    let waiting = Instant::now();
-    assert_eq!(
-        response(sent).await,
-        Err("no response came in time".to_owned())
-    );
-    assert!(waiting.elapsed() < SHORT);
-    warned(
-        &warnings,
-        "the server did not confirm the request in time",
-        &address,
-    );
+    // The servers of the stand take frames of 128 KiB.
+    not_sent(&requester, &address, &vec![7; 512 * 1024]).await;
     proxy.cut();
     drop(connected.shutdown().await);
 }
