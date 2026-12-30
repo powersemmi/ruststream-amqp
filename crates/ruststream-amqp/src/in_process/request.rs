@@ -19,8 +19,9 @@ use crate::reply_link::shut_down;
 ///
 /// # Errors
 ///
-/// Returns what [`send_request`] returns, [`AmqpError::Receive`] when the connection shuts down under the
-/// wait, and [`AmqpError::RequestTimeout`] when no correlated reply arrives within `timeout`.
+/// Returns what [`send_request`] returns, [`AmqpError::Receive`] when the connection shuts down
+/// under the wait, and [`AmqpError::RequestTimeout`] when no correlated reply arrives within
+/// `timeout`.
 pub(crate) async fn request(
     bus: &Arc<Bus>,
     msg: OutgoingFor<'_, Take>,
