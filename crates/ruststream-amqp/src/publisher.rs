@@ -117,13 +117,13 @@ impl AmqpPublisher {
     }
 
     /// What this publisher speaks over, once `connect` has filled the broker's cell.
-    fn link(&self) -> Result<&Link, AmqpError> {
+    pub(crate) fn link(&self) -> Result<&Link, AmqpError> {
         self.cell.get().ok_or(AmqpError::NotConnected)
     }
 }
 
 /// The live connection behind a link, checked open.
-fn open(core: &Arc<AmqpCore>) -> Result<&Arc<AmqpCore>, AmqpError> {
+pub(crate) fn open(core: &Arc<AmqpCore>) -> Result<&Arc<AmqpCore>, AmqpError> {
     core.ensure_open()?;
     Ok(core)
 }
@@ -241,16 +241,16 @@ impl RequestReply for AmqpPublisher {
 
 /// A request ready to be sent: its sender, the message as it travels, and its place on the reply
 /// link.
-struct Outbound {
-    sender: Arc<SenderLink>,
-    message: Message<Data>,
-    link: Arc<ReplyLink>,
-    answer: oneshot::Receiver<Result<AmqpMessage, AmqpError>>,
-    _registered: Registration,
+pub(crate) struct Outbound {
+    pub(crate) sender: Arc<SenderLink>,
+    pub(crate) message: Message<Data>,
+    pub(crate) link: Arc<ReplyLink>,
+    pub(crate) answer: oneshot::Receiver<Result<AmqpMessage, AmqpError>>,
+    pub(crate) registered: Registration,
 }
 
 /// Everything a request needs before it leaves. Nothing of the request is sent yet.
-async fn prepare(
+pub(crate) async fn prepare(
     core: &Arc<AmqpCore>,
     address: &str,
     mut message: Message<Data>,
@@ -280,7 +280,7 @@ async fn prepare(
         message,
         link,
         answer,
-        _registered: registered,
+        registered,
     })
 }
 

@@ -62,6 +62,7 @@ use crate::error::{AmqpError, box_err};
 use crate::in_process::{self, Bus};
 use crate::publisher::{AmqpPublish, AmqpPublisher};
 use crate::reply_link::ReplyHub;
+use crate::requester::{AmqpRequest, AmqpRequester};
 use crate::sender_links::{SenderLink, SenderLinks};
 use crate::session::SharedSession;
 use crate::socket::Socket;
@@ -199,7 +200,7 @@ impl AmqpCore {
             })?;
         // Released only now that the sender is on the address.
         drop(asked);
-        let link = SenderLink::new(sender, watch, turns.clone());
+        let link = SenderLink::new(sender, watch, turns.clone(), address);
         Ok(senders.insert(address, link, &self.runtime))
     }
 
@@ -787,6 +788,45 @@ impl ConnectedAmqpBroker {
     #[must_use]
     pub fn publisher(&self) -> AmqpPublisher {
         AmqpPublisher::new(Arc::clone(&self.cell))
+    }
+
+    /// A requester on this connection, as `policy` describes it.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use ruststream::{Broker, ConnectedBroker};
+    /// use ruststream_amqp::prelude::*;
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Stock {
+    ///     available: bool,
+    /// }
+    ///
+    /// #[derive(Serialize, Outgoing)]
+    /// #[outgoing(name = "inventory.check", response = Stock)]
+    /// struct CheckStock {
+    ///     sku: &'static str,
+    /// }
+    ///
+    /// let connected = AmqpBroker::new("amqp://localhost:5672").connect().await?;
+    /// let inventory = connected.requester(Request::default());
+    /// let stock = inventory
+    ///     .message(&CheckStock { sku: "bolt" })
+    ///     .request()
+    ///     .response()
+    ///     .await?;
+    /// println!("available: {}", stock.available);
+    /// connected.shutdown().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn requester(&self, policy: AmqpRequest) -> AmqpRequester {
+        AmqpRequester::new(self.publisher(), policy)
     }
 
     /// Opens a subscription described by `address`.

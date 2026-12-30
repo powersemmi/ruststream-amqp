@@ -116,12 +116,21 @@ pub(crate) struct SenderLink {
     /// Where the publishes to a dead-letter address wait for their turn, which some may still do
     /// once this link is attached.
     turns: Option<Turns>,
+    /// The address the link is attached to, for what outlives the message that named it.
+    address: Arc<str>,
 }
 
 impl SenderLink {
-    pub(crate) fn new(sender: Sender, watch: Watch, turns: Option<Turns>) -> Self {
+    pub(crate) fn new(sender: Sender, watch: Watch, turns: Option<Turns>, address: &str) -> Self {
         let Watch { ended, lost } = watch;
-        Self::holding(Slot::Live(sender), ended, lost, turns)
+        Self {
+            address: address.into(),
+            ..Self::holding(Slot::Live(sender), ended, lost, turns)
+        }
+    }
+
+    pub(crate) const fn address(&self) -> &Arc<str> {
+        &self.address
     }
 
     /// Whether publishes started before this link was attached may still wait for their turn on it.
@@ -141,6 +150,7 @@ impl SenderLink {
             ended,
             failed,
             turns,
+            address: Arc::default(),
         }
     }
 

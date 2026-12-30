@@ -939,13 +939,13 @@ async fn a_letter_after_the_broker_removed_the_address_is_kept() {
 
 /// What the crate warned about, and what it noted at debug.
 #[derive(Debug, Clone, Default)]
-struct Warnings {
+pub(crate) struct Warnings {
     warned: Arc<Mutex<Vec<String>>>,
     noted: Arc<Mutex<Vec<String>>>,
 }
 
 impl Warnings {
-    fn lines(&self) -> Vec<String> {
+    pub(crate) fn lines(&self) -> Vec<String> {
         Self::read(&self.warned)
     }
 
@@ -989,7 +989,7 @@ impl tracing::Subscriber for Warnings {
         } else {
             &self.noted
         };
-        let mut line = String::new();
+        let mut line = format!("target={} ", event.metadata().target());
         event.record(&mut Line(&mut line));
         lines
             .lock()

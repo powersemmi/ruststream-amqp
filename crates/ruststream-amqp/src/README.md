@@ -99,7 +99,8 @@ item's own documentation keeps the detail.
 - [Headers][c-headers]: the well-known headers in the `properties` section, the rest in
   `application-properties`.
 - [Keys][c-keys]: [`PARTITION_KEY_HEADER`] rides the `group-id` property.
-- [Request-reply][c-request-reply]: `request` over a dynamic reply address, and
+- [Request-reply][c-request-reply]: [`AmqpRequest`], whose requests end in `.request()` and are
+  answered on a dynamic reply address, and
   [responders][c-responders] that answer on it with the request's correlation in its own type:
   [`ReplyCorrelation`] on [`AmqpContext`], the [`AmqpPublishSteps::correlation_id`] step over
   [`AmqpPublishOptions`], and the [`Correlate`] transform for the reply position.
