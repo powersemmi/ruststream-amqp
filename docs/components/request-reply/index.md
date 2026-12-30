@@ -1,6 +1,6 @@
 ---
 title: Request-reply
-description: "AmqpRequest, Request in the prelude, gives a handler a requester that sends typed requests over the reply link of its connection and reads the correlated response."
+description: "AmqpRequest, Request in the prelude, gives a handler a requester: typed requests over the reply link of its connection, and the correlated response to each."
 ---
 
 import Tabs from '@theme/Tabs';
