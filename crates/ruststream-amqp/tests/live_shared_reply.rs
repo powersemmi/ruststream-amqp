@@ -30,19 +30,19 @@ use crate::live;
 const LIMIT: Duration = Duration::from_secs(30);
 
 /// A broker of the stand, and how it addresses a queue.
-struct Stand {
-    url: String,
+pub(crate) struct Stand {
+    pub(crate) url: String,
     prefix: &'static str,
 }
 
 impl Stand {
     /// The address of a queue: `RabbitMQ` names a declared queue by path, Artemis creates it.
-    fn queue(&self, name: &str) -> String {
+    pub(crate) fn queue(&self, name: &str) -> String {
         format!("{}{name}", self.prefix)
     }
 }
 
-fn stands() -> Vec<Stand> {
+pub(crate) fn stands() -> Vec<Stand> {
     [
         ("AMQP_TEST_URL", ""),
         ("AMQP_TEST_RABBITMQ_41_URL", "/queues/"),
@@ -53,7 +53,7 @@ fn stands() -> Vec<Stand> {
     .collect()
 }
 
-async fn connect(url: &str, role: &str) -> ConnectedAmqpBroker {
+pub(crate) async fn connect(url: &str, role: &str) -> ConnectedAmqpBroker {
     AmqpBroker::new(url)
         .container_id(format!("shared-{role}-{}", std::process::id()))
         .connect()
@@ -86,7 +86,7 @@ async fn reply(answers: &AmqpPublisher, request: &AmqpMessage, id_from: &str) ->
 
 /// Answers every request with its own payload until told to stop. A queue keeps what an earlier
 /// run left, whose requester is gone, so a refused reply is not a failure here.
-async fn respond(
+pub(crate) async fn respond(
     stand: &Stand,
     queue: &str,
     id_from: &'static str,
@@ -121,7 +121,7 @@ async fn request(publisher: &AmqpPublisher, to: &str, payload: &[u8]) -> Vec<u8>
         .to_vec()
 }
 
-async fn finish(
+pub(crate) async fn finish(
     connected: ConnectedAmqpBroker,
     (stop, responding): (oneshot::Sender<()>, JoinHandle<ConnectedAmqpBroker>),
 ) {

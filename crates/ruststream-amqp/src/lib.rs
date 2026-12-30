@@ -16,6 +16,7 @@ pub mod prelude;
 mod publish_step;
 mod publisher;
 mod reply_link;
+mod requester;
 mod sender_links;
 mod session;
 mod settle;
@@ -34,6 +35,7 @@ pub use error::AmqpError;
 pub use message::{AmqpMessage, PARTITION_KEY_HEADER};
 pub use publish_step::{AmqpId, AmqpPublishOptions, AmqpPublishSteps};
 pub use publisher::{AmqpPublish, AmqpPublisher};
+pub use requester::{AmqpPendingResponse, AmqpRequest, AmqpRequester};
 pub use subscriber::AmqpSubscriber;
 #[cfg(any(feature = "rustls", feature = "native-tls"))]
 pub use tls::Tls;

@@ -38,7 +38,7 @@ use url::Url;
 
 pub(crate) use bus::Bus;
 pub(crate) use deliveries::{BusDeliveries, Settlement};
-pub(crate) use request::request;
+pub(crate) use request::{Sent, request, send_request};
 #[cfg(feature = "transaction")]
 pub(crate) use txn::{OwnedBuffer, TxnBuffer};
 

@@ -269,6 +269,13 @@ impl Proxy {
             .send_modify(|state| state.withheld |= 1 << ATTACH | 1 << FLOW);
     }
 
+    /// Drops the broker's flow frames from here on, so a sender link gets no credit.
+    pub(crate) fn withhold_flows(&self) {
+        self.shared
+            .state
+            .send_modify(|state| state.withheld |= 1 << FLOW);
+    }
+
     /// Keeps the broker's next answer to an attach back for good, while the rest goes through.
     pub(crate) fn hold_next_attach(&self) {
         self.shared
