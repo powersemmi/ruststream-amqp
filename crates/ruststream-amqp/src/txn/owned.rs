@@ -82,6 +82,11 @@ use crate::publisher::accepted;
 /// # }
 /// # fn main() {}
 /// ```
+///
+/// # Cancel safety
+///
+/// A dropped publish may be part of the commit, whatever its size, so publishing the message again
+/// may deliver it twice.
 #[must_use = "a transaction does nothing until settled with commit() or abort()"]
 pub struct AmqpTransaction {
     /// `Some` until `commit` or `abort` consumes the value; `Drop` rolls back what it finds here.

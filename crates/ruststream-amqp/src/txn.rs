@@ -167,6 +167,11 @@ impl ConnectedAmqpBroker {
 ///
 /// A clone is the same handle: it shares the connection and the borrowed transaction, so a
 /// message a clone publishes between `begin_transaction` and `commit` joins the open one.
+///
+/// # Cancel safety
+///
+/// A dropped publish may still arrive, whatever its size. Inside a transaction it may be part of
+/// the commit, and publishing the message again may then deliver it twice.
 #[derive(Clone)]
 pub struct AmqpTxnPublisher {
     // Shared so that a clone, which a handler makes to carry the publisher into a continuation,
