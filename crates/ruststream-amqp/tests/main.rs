@@ -12,6 +12,7 @@ mod integration_amqp;
 mod live_correlation;
 mod live_dead_letter;
 mod live_descriptor;
+mod live_dropped_publish;
 mod live_headers;
 mod live_lost_connection;
 mod live_overlapping;

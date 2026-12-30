@@ -182,7 +182,9 @@ impl SenderLink {
                 Slot::Live(sender) => {
                     let started = tokio::select! {
                         biased;
-                        started = start(sender) => started,
+                        // Uninterrupted by the task's cooperative budget: a send dropped between
+                        // two transfers of one message leaves the link unusable.
+                        started = unconstrained(start(sender)) => started,
                         why = session_end(&mut ended) => Err(SendFailure::stopped(why)),
                     };
                     match started {
