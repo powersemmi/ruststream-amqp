@@ -19,7 +19,7 @@ use ruststream::{
     Broker, ConnectedBroker, HeaderMap, IncomingMessage, OutgoingMessage, Publisher, RequestReply,
     Subscriber,
 };
-use ruststream_amqp::{AmqpAddress, AmqpBroker, ConnectedAmqpBroker};
+use ruststream_amqp::{AmqpAddress, AmqpBroker, AmqpError, ConnectedAmqpBroker};
 
 use crate::live;
 
@@ -111,4 +111,165 @@ async fn a_request_reply_round_trip_is_not_paced_by_a_tcp_timer() {
         "a round trip took {per_exchange:?}, which is a delayed acknowledgement rather than this \
          crate: the connection's socket is left with Nagle's algorithm on"
     );
+}
+
+/// The `message-id` a caller puts on its request.
+const CALLER_ID: &str = "order-42";
+
+/// Sends one request carrying the caller's `message-id` to a responder that answers with that
+/// `message-id` as the response's `correlation-id`, and returns how long the wait took and what
+/// it ended with.
+async fn answered_by_message_id(url: &str, address: &str) -> (Duration, Result<Vec<u8>, String>) {
+    let responder = connect(url).await;
+    let mut subscriber = responder
+        .subscribe_address(AmqpAddress::queue(address))
+        .await
+        .expect("subscription opens");
+    let answers = responder.publisher();
+    let answering = tokio::spawn(async move {
+        let mut stream = pin!(subscriber.stream());
+        let request = stream
+            .next()
+            .await
+            .expect("the stream is open")
+            .expect("the delivery is ok");
+        let reply_to = request
+            .headers()
+            .reply_to()
+            .expect("the request names a reply address")
+            .to_owned();
+        let message_id = request
+            .headers()
+            .get_str("message-id")
+            .expect("the request has a message-id")
+            .to_owned();
+        request.ack().await.expect("ack succeeds");
+        assert_eq!(message_id, CALLER_ID, "the caller's message-id travels");
+        let mut headers = HeaderMap::new();
+        headers.insert("correlation-id", message_id);
+        answers
+            .publish(
+                OutgoingMessage::new(&reply_to, b"pong".as_slice()).with_headers(headers),
+                None,
+            )
+            .await
+            .expect("the reply is published");
+    });
+
+    let requester = connect(url).await;
+    let mut headers = HeaderMap::new();
+    headers.insert("message-id", CALLER_ID);
+    let started = Instant::now();
+    let outcome = requester
+        .publisher()
+        .request(
+            OutgoingMessage::new(address, b"ping".as_slice()).with_headers(headers),
+            Duration::from_secs(5),
+        )
+        .await;
+    let waited = started.elapsed();
+
+    answering.await.expect("the responder finishes");
+    requester.shutdown().await.expect("shutdown succeeds");
+    responder.shutdown().await.expect("shutdown succeeds");
+    (
+        waited,
+        outcome
+            .map(|reply| reply.payload().to_vec())
+            .map_err(|error| error.to_string()),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_correlated_by_the_callers_message_id_reaches_the_requester() {
+    let Some(url) = test_url() else { return };
+    let address = format!("rr.message-id.{}", std::process::id());
+    let (waited, outcome) = answered_by_message_id(&url, &address).await;
+    eprintln!("artemis: waited {waited:?}, ended with {outcome:?}");
+    assert_eq!(outcome, Ok(b"pong".to_vec()), "waited {waited:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rabbitmq_response_correlated_by_the_callers_message_id_reaches_the_requester() {
+    let mut results = Vec::new();
+    for name in ["AMQP_TEST_RABBITMQ_URL", "AMQP_TEST_RABBITMQ_41_URL"] {
+        let Some(url) = live::url(name) else { return };
+        let (waited, outcome) = answered_by_message_id(&url, "/queues/rr.echo").await;
+        eprintln!("{name}: waited {waited:?}, ended with {outcome:?}");
+        results.push((name, outcome));
+    }
+    for (name, outcome) in results {
+        assert_eq!(outcome, Ok(b"pong".to_vec()), "{name}");
+    }
+}
+
+/// Both requests wait at the connection's one reply address. The first owns the `message-id`: the
+/// second is sent like any other, and its end leaves the first's entry where it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_of_two_requests_with_one_message_id_keeps_it_when_the_second_ends() {
+    let Some(url) = test_url() else { return };
+    let address = format!("rr.shared-id.{}", std::process::id());
+    let responder = connect(&url).await;
+    let mut subscriber = responder
+        .subscribe_address(AmqpAddress::queue(&address))
+        .await
+        .expect("subscription opens");
+    let mut requests = pin!(subscriber.stream());
+    let requester = connect(&url).await;
+    let ask = |wait| {
+        let publisher = requester.publisher();
+        let address = address.clone();
+        tokio::spawn(async move {
+            let mut headers = HeaderMap::new();
+            headers.insert("message-id", CALLER_ID);
+            publisher
+                .request(
+                    OutgoingMessage::new(&address, b"ping".as_slice()).with_headers(headers),
+                    wait,
+                )
+                .await
+                .map(|reply| reply.payload().to_vec())
+                .map_err(|error| error.to_string())
+        })
+    };
+
+    let first = ask(WAIT);
+    let request = requests
+        .next()
+        .await
+        .expect("the stream is open")
+        .expect("the delivery is ok");
+    let reply_to = request
+        .headers()
+        .reply_to()
+        .expect("the request names a reply address")
+        .to_owned();
+    request.ack().await.expect("ack succeeds");
+    // Long enough for the queue to take it, short enough to end while the first still waits.
+    let second = ask(Duration::from_secs(1));
+    let request = requests
+        .next()
+        .await
+        .expect("the stream is open")
+        .expect("the delivery is ok");
+    request.ack().await.expect("ack succeeds");
+    assert_eq!(
+        second.await.expect("joins"),
+        Err(AmqpError::RequestTimeout.to_string())
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert("correlation-id", CALLER_ID);
+    responder
+        .publisher()
+        .publish(
+            OutgoingMessage::new(&reply_to, b"pong".as_slice()).with_headers(headers),
+            None,
+        )
+        .await
+        .expect("the reply is published");
+    assert_eq!(first.await.expect("joins"), Ok(b"pong".to_vec()));
+
+    requester.shutdown().await.expect("shutdown succeeds");
+    responder.shutdown().await.expect("shutdown succeeds");
 }

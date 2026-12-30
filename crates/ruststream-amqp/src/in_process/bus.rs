@@ -1,10 +1,11 @@
 //! [`Bus`]: the shared state of one in-process connection.
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
-use ruststream::RawMessage;
 use ruststream::testing::Coordinator;
+use ruststream::{Bytes, RawMessage};
 
 use super::router::{AddressRouter, Delivery, DeliveryReceiver, SubscriptionId};
 use crate::address::Routing;
@@ -19,6 +20,9 @@ pub(crate) struct Bus {
     closed: AtomicBool,
     /// Names the private reply addresses of requests, as the peer names a dynamic terminus.
     reply_seq: AtomicU64,
+    /// The `message-id`s of the callers that a waiting request owns. A server's requests share one
+    /// reply address, where the first request with an id is the one found by it.
+    message_ids: Mutex<HashSet<Bytes>>,
 }
 
 impl Bus {
@@ -143,6 +147,22 @@ impl Bus {
 
     pub(crate) fn published(&self, address: &str) -> Vec<RawMessage> {
         self.router.published(address)
+    }
+
+    /// Whether a request is the first that waits with `message_id`.
+    pub(crate) fn own_message_id(&self, message_id: &Bytes) -> bool {
+        self.message_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(message_id.clone())
+    }
+
+    /// Lets go of a `message-id` its owner held.
+    pub(crate) fn disown_message_id(&self, message_id: &Bytes) {
+        self.message_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(message_id);
     }
 
     pub(crate) fn next_reply_address(&self) -> String {
