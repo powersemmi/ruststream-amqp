@@ -82,6 +82,8 @@ pub use ruststream::prelude::*;
 // `Partitioned` is deliberately not re-exported, though `AmqpMessage` implements it: the core also
 // surfaces `partition_key` as a defaulted method on `IncomingMessage`, which this glob carries, so
 // adding the capability trait makes the plain `msg.partition_key()` ambiguous (E0034).
+// `RequestReply` is deprecated in the core; a service built on it keeps compiling.
+#[allow(deprecated)]
 pub use ruststream::RequestReply;
 
 // The broker's own surface a service names while it builds the app and declares its

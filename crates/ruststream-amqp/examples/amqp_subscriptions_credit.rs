@@ -7,6 +7,9 @@
 //! cargo run --example amqp_subscriptions_credit -- run
 //! ```
 
+// The example publishes through `Publisher::publish`.
+#![allow(deprecated)]
+
 use ruststream_amqp::prelude::*;
 use serde::{Deserialize, Serialize};
 

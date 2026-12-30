@@ -8,8 +8,11 @@ use std::time::Duration;
 use fe2o3_amqp_types::messaging::{Data, Message, Outcome, Properties};
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
+// Deprecated in the core, and still served.
+#[allow(deprecated)]
+use ruststream::RequestReply;
 use ruststream::{
-    OutgoingFor, PairError, PublishOutcome, PublishPolicy, Publisher, RequestReply, Take,
+    FromFramework, OutgoingFor, PairError, PublishOutcome, PublishPolicy, Publisher, Take,
 };
 use tokio::sync::oneshot;
 
@@ -170,10 +173,11 @@ impl Publisher for AmqpPublisher {
     /// connected or outlived its connection, a header no `AMQP` property holds, a sender link the
     /// peer would not attach. Once the client sends it the message is the client's, and a send the
     /// peer refuses returns none.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingFor<'msg, Take>,
         options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, AmqpError, Take> {
         let correlation = options.and_then(|options| options.correlation_id.as_ref());
         let (link, msg) = keep(self.link(), msg)?;
@@ -192,6 +196,7 @@ impl Publisher for AmqpPublisher {
     }
 }
 
+#[allow(deprecated)] // Deprecated in the core, and still served.
 impl RequestReply for AmqpPublisher {
     type Reply = AmqpMessage;
 

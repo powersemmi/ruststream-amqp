@@ -5,6 +5,9 @@
 //! cargo run --example manual_guide_request_reply --features testing -- run
 //! ```
 
+// `RequestReply` is deprecated in the core and served by this crate.
+#![allow(deprecated)]
+
 use std::error::Error;
 use std::future::ready;
 use std::iter;

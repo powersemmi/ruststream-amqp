@@ -7,6 +7,9 @@
 //! cargo run --example manual_amqp_request_reply -- run
 //! ```
 
+// `RequestReply` is deprecated in the core and served by this crate.
+#![allow(deprecated)]
+
 use std::error::Error;
 use std::io;
 use std::iter;
