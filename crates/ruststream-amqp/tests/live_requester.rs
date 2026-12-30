@@ -5,14 +5,16 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use ruststream::runtime::{PublishExt, RequestError};
 use ruststream::{
-    Broker, ConnectedBroker, FromFramework, HeaderMap, IncomingMessage, OutgoingMessage,
+    Broker, ConnectedBroker, FromFramework, HeaderMap, IncomingMessage, Outgoing, OutgoingMessage,
     PendingResponse, Publisher, Requester, Settle, Subscriber,
 };
 use ruststream_amqp::{
     AmqpAddress, AmqpBroker, AmqpError, AmqpMessage, AmqpPendingResponse, AmqpRequest,
     AmqpRequester, AmqpSubscriber, ConnectedAmqpBroker,
 };
+use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
 use crate::live;
@@ -410,4 +412,158 @@ async fn a_request_nobody_answers_is_warned_about_once() {
         &address,
     );
     connected.shutdown().await.expect("shutdown succeeds");
+}
+
+/// How long a request lasts in a test where something else has to end it.
+const OUTLASTS: Duration = Duration::from_secs(60);
+
+/// A request the server has and has not confirmed when `lose` takes the connection away: given
+/// back as sent, and over with the reason.
+async fn lost_after_the_hand_over<F: Future<Output = ()>>(
+    case: &str,
+    lose: impl FnOnce(Proxy, ConnectedAmqpBroker) -> F,
+) {
+    let Some((proxy, connected, requester, address)) = behind_a_proxy(case).await else {
+        return;
+    };
+    let url = live::url("AMQP_TEST_URL").expect("checked above");
+    let responder = connect(&url, &format!("{case}-responder")).await;
+    let mut subscriber = watch(&responder, &address).await;
+    let mut requests = pin!(subscriber.stream());
+    warm_up(&requester, &responder, &mut requests, &address).await;
+    proxy.withhold_outcomes();
+
+    let (sent, request) = timeout(LIMIT, async {
+        tokio::join!(ask(&requester, &address, b"ask", OUTLASTS), async {
+            let request = next(&mut requests).await;
+            lose(proxy, connected).await;
+            request
+        })
+    })
+    .await
+    .expect("the sending ends with the connection");
+    assert_eq!(request.payload(), b"ask", "the server has it");
+    request.ack().await.expect("ack succeeds");
+    let sent = sent.expect("it may have arrived");
+    assert_eq!(sent.time_left(), Duration::ZERO);
+    let outcome = response(sent).await.expect_err("nobody answered");
+    assert!(
+        outcome.starts_with("the broker failed before a response came: amqp publish"),
+        "{outcome}"
+    );
+    responder.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_lost_with_its_connection_is_given_back_as_sent() {
+    lost_after_the_hand_over("cut", async |proxy, connected| {
+        proxy.cut();
+        drop(connected.shutdown().await);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_a_shutdown_leaves_unconfirmed_is_given_back_as_sent() {
+    lost_after_the_hand_over("closing", async |proxy, connected| {
+        // The server's outcome never comes, so the shutdown gives the connection up.
+        drop(connected.shutdown().await);
+        drop(proxy);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_that_came_before_the_connection_was_lost_is_given() {
+    let Some((proxy, connected, requester, address)) = behind_a_proxy("answered").await else {
+        return;
+    };
+    let url = live::url("AMQP_TEST_URL").expect("checked above");
+    let responder = connect(&url, "answered-responder").await;
+    let mut subscriber = watch(&responder, &address).await;
+    let mut requests = pin!(subscriber.stream());
+    // A confirmed request, answered after the one under test: responses come in order on the one
+    // reply link, so its response says the earlier one is here.
+    let marker = ask(&requester, &address, b"marker", LIMIT)
+        .await
+        .expect("sent");
+    let first = next(&mut requests).await;
+    proxy.withhold_outcomes();
+
+    let (sent, ()) = timeout(LIMIT, async {
+        tokio::join!(ask(&requester, &address, b"ask", OUTLASTS), async {
+            let request = next(&mut requests).await;
+            answer(&responder, request).await;
+            answer(&responder, first).await;
+            assert_eq!(response(marker).await, Ok(b"marker".to_vec()));
+            proxy.cut();
+        })
+    })
+    .await
+    .expect("the sending ends with the connection");
+
+    let sent = sent.expect("it may have arrived");
+    assert_eq!(response(sent).await, Ok(b"ask".to_vec()));
+    drop(connected.shutdown().await);
+    responder.shutdown().await.expect("shutdown succeeds");
+}
+
+#[derive(Serialize, Outgoing)]
+#[outgoing(response = Told)]
+struct Ask {
+    n: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Told {}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_of_the_builder_is_not_sent() {
+    let Some((proxy, connected, requester, address)) = behind_a_proxy("notsent").await else {
+        return;
+    };
+    proxy.hold_next_outcome();
+    let question = Ask { n: 1 };
+
+    let (sent, ()) = timeout(LIMIT, async {
+        tokio::join!(requester.message(&question).to(&address).request(), async {
+            proxy.outcome_held().await;
+            proxy.release_outcome(true);
+        })
+    })
+    .await
+    .expect("a refusal ends the sending");
+
+    assert!(
+        matches!(sent, Err(RequestError::NotSent(_))),
+        "{:?}",
+        sent.map(drop)
+    );
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_lost_before_the_hand_over_is_an_error_of_the_sending() {
+    let Some((proxy, connected, requester, address)) = behind_a_proxy("early").await else {
+        return;
+    };
+    // No credit, so the client keeps the request.
+    proxy.withhold_flows();
+
+    let (sent, ()) = timeout(LIMIT, async {
+        tokio::join!(ask(&requester, &address, b"ask", OUTLASTS), async {
+            while proxy.senders_attached() == 0 {
+                tokio::task::yield_now().await;
+            }
+            proxy.cut();
+        })
+    })
+    .await
+    .expect("the sending ends with the connection");
+    assert!(
+        sent.is_err() && !matches!(sent, Err(AmqpError::RequestTimeout)),
+        "{:?}",
+        sent.map(drop)
+    );
+    drop(connected.shutdown().await);
 }
