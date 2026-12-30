@@ -15,8 +15,9 @@ use std::time::Duration;
 use fe2o3_amqp::connection::ConnectionHandle;
 use fe2o3_amqp::session::SessionHandle;
 use fe2o3_amqp::{Connection, Receiver, Sender, Session};
+use fe2o3_amqp_types::definitions::{Fields, SenderSettleMode};
 use fe2o3_amqp_types::messaging::{ApplicationProperties, Body, Message, Properties, Source};
-use fe2o3_amqp_types::primitives::Value;
+use fe2o3_amqp_types::primitives::{OrderedMap, Symbol, Value};
 use futures::future::{join, join_all};
 use futures::{FutureExt, Stream, StreamExt};
 use ruststream::runtime::RunningApp;
@@ -437,44 +438,263 @@ async fn a_missing_dead_letter_queue_fails_as_any_missing_queue_on_rabbitmq_4_1(
     }
 }
 
-/// The ask would make this broker delete an `auto_delete` queue nobody has read yet, with the
-/// letters in it: the receiver that asked is the last one to leave.
-async fn not_asked_on_rabbit(url: String) {
-    let proxy = Proxy::start(&url).await;
-    let connected = connect(&proxy.url()).await;
-    declare(&connected, RABBIT_DEAD);
-    send(&connected.publisher(), RABBIT_DEAD)
+/// Creates a queue on `RabbitMQ`, over its management on `AMQP`, so each case has a fresh one.
+async fn declare_rabbit_queue(url: &str, queue: &str, auto_delete: bool, single_active: bool) {
+    let mut paired = Fields::default();
+    paired.insert(Symbol::from("paired"), Value::Bool(true));
+    let proxy = Proxy::start(url).await;
+    let mut connection = Connection::open(name("dead-letter-declaring"), proxy.url().as_str())
         .await
-        .expect("publish succeeds");
-    assert_eq!(proxy.receivers_attached(), 0);
+        .expect("the management connects");
+    let mut session = Session::begin(&mut connection)
+        .await
+        .expect("a session begins");
+    let mut requests = Sender::builder()
+        .name("paired.s")
+        .target("/management")
+        .sender_settle_mode(SenderSettleMode::Settled)
+        .properties(paired.clone())
+        .attach(&mut session)
+        .await
+        .expect("the requests' link attaches");
+    let mut answers = Receiver::builder()
+        .name("paired.r")
+        .source("/management")
+        .properties(paired)
+        .attach(&mut session)
+        .await
+        .expect("the answers' link attaches");
+    let mut arguments = OrderedMap::new();
+    if single_active {
+        arguments.insert(
+            Value::String("x-single-active-consumer".to_owned()),
+            Value::Bool(true),
+        );
+    }
+    let mut body = OrderedMap::new();
+    for (key, value) in [
+        ("durable", Value::Bool(true)),
+        ("auto_delete", Value::Bool(auto_delete)),
+        ("arguments", Value::Map(arguments)),
+    ] {
+        body.insert(Value::String(key.to_owned()), value);
+    }
+    let request = Message::builder()
+        .properties(
+            Properties::builder()
+                .message_id(queue.to_owned())
+                .to(format!("/queues/{queue}"))
+                .subject("PUT".to_owned())
+                .reply_to("$me".to_owned())
+                .build(),
+        )
+        .value(Value::Map(body))
+        .build();
+    drop(requests.send(request).await.expect("the request is sent"));
+    let answer = timeout(RECV_TIMEOUT, answers.recv::<Body<Value>>())
+        .await
+        .expect("the management answers")
+        .expect("the answer is read");
+    answers
+        .accept(&answer)
+        .await
+        .expect("the answer is accepted");
+    let status = answer
+        .message()
+        .properties
+        .as_ref()
+        .and_then(|properties| properties.subject.clone());
+    assert_eq!(status.as_deref(), Some("201"), "{:?}", answer.body());
+    requests.close().await.expect("the requests' link closes");
+    answers.close().await.expect("the answers' link closes");
+    session.end().await.expect("the session ends");
+    connection.close().await.expect("the connection closes");
+}
+
+/// A queue the broker removes with its last reader, never read yet, and one letter waiting in it:
+/// a dead letter to it under the address `prefix` gives joins that letter, and both stay.
+async fn kept_in_an_unread_auto_delete_queue(url: String, case: &str, prefix: &str) {
+    let queue = name(&format!("dl.unread.{case}"));
+    declare_rabbit_queue(&url, &queue, true, false).await;
+    let existing = format!("/queues/{queue}");
+    // Over a connection of its own: a link already attached to the address asks for nothing.
+    let sending = connect(&url).await;
+    send(&sending.publisher(), &existing)
+        .await
+        .expect("a letter waits");
+    sending.shutdown().await.expect("shutdown succeeds");
+    let connected = connect(&url).await;
+    let dead = format!("{prefix}{queue}");
+    declare(&connected, &dead);
+    send(&connected.publisher(), &dead)
+        .await
+        .expect("the dead letter is taken");
     let mut letters = connected
-        .subscribe_address(AmqpAddress::queue(RABBIT_DEAD))
+        .subscribe_address(AmqpAddress::queue(&existing))
         .await
-        .expect("the queue subscription opens");
+        .expect("the queue is still there");
     {
         let mut stream = pin!(letters.stream());
-        let arrived = timeout(RECV_TIMEOUT, stream.next())
-            .await
-            .expect("the letter must arrive")
-            .expect("the stream is open")
-            .expect("the delivery is read");
-        arrived.ack().await.expect("ack succeeds");
+        for _ in 0..2 {
+            let arrived = timeout(RECV_TIMEOUT, stream.next())
+                .await
+                .expect("both letters must arrive")
+                .expect("the stream is open")
+                .expect("the delivery is read");
+            arrived.ack().await.expect("ack succeeds");
+        }
     }
     connected.shutdown().await.expect("shutdown succeeds");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_receiver_visits_the_dead_letter_queue_on_rabbitmq_4_4() {
-    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_URL") {
-        not_asked_on_rabbit(url).await;
+async fn an_unread_queue_keeps_its_letters_at_the_queue_address_on_rabbitmq_4_1() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") {
+        kept_in_an_unread_auto_delete_queue(url, "queue", "/queue/").await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_receiver_visits_the_dead_letter_queue_on_rabbitmq_4_1() {
+async fn an_unread_queue_keeps_its_letters_at_the_amq_queue_address_on_rabbitmq_4_1() {
     if let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") {
-        not_asked_on_rabbit(url).await;
+        kept_in_an_unread_auto_delete_queue(url, "amq", "/amq/queue/").await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_queue_keeps_its_letters_at_its_bare_name_on_rabbitmq_4_1() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") {
+        kept_in_an_unread_auto_delete_queue(url, "bare", "").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_queue_keeps_its_letters_at_the_queues_address_on_rabbitmq_4_1() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") {
+        kept_in_an_unread_auto_delete_queue(url, "queues", "/queues/").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unread_queue_keeps_its_letters_at_the_queues_address_on_rabbitmq_4_4() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_URL") {
+        kept_in_an_unread_auto_delete_queue(url, "queues", "/queues/").await;
+    }
+}
+
+/// The receiver that asks is the first one on the queue, so a queue that gives its letters to one
+/// reader at a time would starve every other while it stayed. The broker's answer to the ask is
+/// held back, so the reader comes while that receiver would still be attached.
+async fn a_reader_is_not_starved_by_the_ask(url: String) {
+    let queue = name("dl.single");
+    declare_rabbit_queue(&url, &queue, false, true).await;
+    let dead = format!("/queues/{queue}");
+    let proxy = Proxy::start(&url).await;
+    let asking = connect(&proxy.url()).await;
+    declare(&asking, &dead);
+    proxy.hold_next_attach();
+    proxy.hold_next_end();
+    let letter = tokio::spawn({
+        let (publisher, dead) = (asking.publisher(), dead.clone());
+        async move { send(&publisher, &dead).await }
+    });
+    timeout(PROMPT, proxy.answer_held())
+        .await
+        .expect("the broker answers the ask");
+    let reading = connect(&url).await;
+    let mut letters = reading
+        .subscribe_address(AmqpAddress::queue(&dead))
+        .await
+        .expect("the queue subscription opens");
+    let sending = connect(&url).await;
+    send(&sending.publisher(), &dead)
+        .await
+        .expect("publish succeeds");
+    {
+        let mut stream = pin!(letters.stream());
+        // Well within the time the ask waits for its answer, after which its receiver may leave.
+        let arrived = timeout(PROMPT, stream.next())
+            .await
+            .expect("the reader is given the letter")
+            .expect("the stream is open")
+            .expect("the delivery is read");
+        assert_eq!(arrived.payload(), b"letter");
+        arrived.ack().await.expect("ack succeeds");
+    }
+    letter.abort();
+    proxy.cut();
+    sending.shutdown().await.expect("shutdown succeeds");
+    reading.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_active_reader_is_not_starved_on_rabbitmq_4_1() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") {
+        a_reader_is_not_starved_by_the_ask(url).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_active_reader_is_not_starved_on_rabbitmq_4_4() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_URL") {
+        a_reader_is_not_starved_by_the_ask(url).await;
+    }
+}
+
+/// The ask of a broker that refuses it is an ordinary thing: nothing is warned about.
+async fn refused_ask_is_quiet(url: String) {
+    let queue = name("dl.quiet");
+    declare_rabbit_queue(&url, &queue, false, false).await;
+    let dead = format!("/queues/{queue}");
+    let connected = connect(&url).await;
+    declare(&connected, &dead);
+    let warnings = Warnings::default();
+    {
+        let _set = tracing::subscriber::set_default(warnings.clone());
+        send(&connected.publisher(), &dead)
+            .await
+            .expect("the dead letter is taken");
+    }
+    assert!(warnings.lines().is_empty(), "{:?}", warnings.lines());
+    let refusals: Vec<String> = warnings
+        .debugs()
+        .into_iter()
+        .filter(|line| line.contains("no queue was made for dead letters"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{:?}", warnings.debugs());
+    assert!(refusals[0].contains(&dead), "{refusals:?}");
+    assert!(refusals[0].contains("rcv-settle-mode"), "{refusals:?}");
+    connected.shutdown().await.expect("shutdown succeeds");
+}
+
+#[tokio::test]
+async fn a_refused_ask_is_not_warned_about_on_rabbitmq_4_1() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") {
+        refused_ask_is_quiet(url).await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_ask_is_not_warned_about_on_rabbitmq_4_4() {
+    if let Some(url) = live::url("AMQP_TEST_RABBITMQ_URL") {
+        refused_ask_is_quiet(url).await;
+    }
+}
+
+/// A topic nobody is bound to keeps nothing, and the publish says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dead_letter_to_an_unbound_topic_is_not_taken_on_rabbitmq_4_1() {
+    let Some(url) = live::url("AMQP_TEST_RABBITMQ_41_URL") else {
+        return;
+    };
+    let connected = connect(&url).await;
+    let dead = format!("/topic/{}", name("dl.unbound"));
+    declare(&connected, &dead);
+    let refused = send(&connected.publisher(), &dead)
+        .await
+        .expect_err("the broker keeps the letter nowhere");
+    assert!(format!("{refused:?}").contains("Released"), "{refused:?}");
+    connected.shutdown().await.expect("shutdown succeeds");
 }
 
 /// The stand creates nothing under `closed.`.
@@ -717,16 +937,24 @@ async fn a_letter_after_the_broker_removed_the_address_is_kept() {
     .await;
 }
 
-/// Collects the warnings of the thread it is set on.
-#[derive(Clone, Default)]
-struct Warnings(Arc<Mutex<Vec<String>>>);
+/// What the crate warned about, and what it noted at debug.
+#[derive(Debug, Clone, Default)]
+struct Warnings {
+    warned: Arc<Mutex<Vec<String>>>,
+    noted: Arc<Mutex<Vec<String>>>,
+}
 
 impl Warnings {
     fn lines(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        Self::read(&self.warned)
+    }
+
+    fn debugs(&self) -> Vec<String> {
+        Self::read(&self.noted)
+    }
+
+    fn read(lines: &Mutex<Vec<String>>) -> Vec<String> {
+        lines.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -741,6 +969,7 @@ impl Visit for Line<'_> {
 impl tracing::Subscriber for Warnings {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         *metadata.level() == Level::WARN
+            || *metadata.level() == Level::DEBUG && metadata.target().starts_with("ruststream_amqp")
     }
 
     fn new_span(&self, _: &Attributes<'_>) -> Id {
@@ -752,12 +981,17 @@ impl tracing::Subscriber for Warnings {
     fn record_follows_from(&self, _: &Id, _: &Id) {}
 
     fn event(&self, event: &Event<'_>) {
-        if *event.metadata().level() != Level::WARN {
+        if !self.enabled(event.metadata()) {
             return;
         }
+        let lines = if *event.metadata().level() == Level::WARN {
+            &self.warned
+        } else {
+            &self.noted
+        };
         let mut line = String::new();
         event.record(&mut Line(&mut line));
-        self.0
+        lines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(line);
