@@ -99,7 +99,12 @@ pub enum AmqpError {
         address: String,
     },
 
-    /// A request/reply round trip did not produce a reply within the caller's timeout.
+    /// A request carries a setting the requester sets itself, so it is not sent.
+    #[error("amqp request refused: {0}")]
+    InvalidRequest(String),
+
+    /// A request ran out of time: [`RequestReply::request`](ruststream::RequestReply) had no
+    /// response in time, or a request sent through the publish builder was not sent in time.
     #[error("amqp request timed out")]
     RequestTimeout,
 

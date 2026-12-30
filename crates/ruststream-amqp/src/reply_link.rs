@@ -326,6 +326,18 @@ impl ReplyHub {
     }
 }
 
+#[cfg(test)]
+impl ReplyHub {
+    /// How many entries the requests of this connection hold on the current link.
+    pub(crate) fn waiting(&self) -> usize {
+        let current = lock(&self.links).current.clone();
+        current.map_or(0, |link| match &*lock(&link.state) {
+            State::Open(waiting) => waiting.by_id.len() + waiting.by_message_id.len(),
+            State::Over(_) => 0,
+        })
+    }
+}
+
 /// Ends the link with its task, however the task ends.
 struct Ending(Arc<ReplyLink>);
 

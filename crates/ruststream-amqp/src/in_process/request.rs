@@ -19,14 +19,14 @@ use crate::reply_link::shut_down;
 ///
 /// # Errors
 ///
-/// Returns what [`send`] returns, [`AmqpError::Receive`] when the connection shuts down under the
+/// Returns what [`send_request`] returns, [`AmqpError::Receive`] when the connection shuts down under the
 /// wait, and [`AmqpError::RequestTimeout`] when no correlated reply arrives within `timeout`.
 pub(crate) async fn request(
     bus: &Arc<Bus>,
     msg: OutgoingFor<'_, Take>,
     timeout: Duration,
 ) -> Result<AmqpMessage, AmqpError> {
-    let mut sent = send(bus, msg)?;
+    let mut sent = send_request(bus, msg)?;
     tokio::time::timeout(timeout, sent.answer())
         .await
         .unwrap_or(Err(AmqpError::RequestTimeout))
@@ -43,7 +43,7 @@ pub(crate) async fn request(
 ///
 /// Returns [`AmqpError::NotConnected`] once the connection has shut down and
 /// [`AmqpError::PublishNotAccepted`] for a request to the empty address.
-pub(crate) fn send(bus: &Arc<Bus>, msg: OutgoingFor<'_, Take>) -> Result<Sent, AmqpError> {
+pub(crate) fn send_request(bus: &Arc<Bus>, msg: OutgoingFor<'_, Take>) -> Result<Sent, AmqpError> {
     bus.ensure_live()?;
     let address = msg.name();
     ensure_node(address)?;
@@ -139,6 +139,18 @@ mod tests {
 
     use super::*;
     use crate::message::{build_message, read_amqp};
+
+    #[tokio::test]
+    async fn a_dropped_request_leaves_its_reply_address_empty() {
+        let bus = Arc::new(Bus::default());
+        let message = OutgoingMessage::produced("requests", BytesMut::new());
+        let sent = send_request(&bus, message).expect("sent");
+        assert_eq!(bus.termini("in-process-reply-0"), (1, 0));
+
+        drop(sent);
+
+        assert_eq!(bus.termini("in-process-reply-0"), (0, 0));
+    }
 
     /// A request that forwards a delivery's headers writes its own correlation over them, so the
     /// type the forwarded id had says nothing about the one the responder reads.

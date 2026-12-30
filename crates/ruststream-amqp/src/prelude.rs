@@ -91,7 +91,8 @@ pub use ruststream::RequestReply;
 // service that names them has left the broker-agnostic path.
 pub use crate::{
     AmqpAddress, AmqpBroker, AmqpContext, AmqpError, AmqpId, AmqpPublish, AmqpPublish as Publish,
-    AmqpPublishOptions, AmqpPublishSteps, Correlate, ReplyCorrelation, Sasl, SettleMode,
+    AmqpPublishOptions, AmqpPublishSteps, AmqpRequest, AmqpRequest as Request, Correlate,
+    ReplyCorrelation, Sasl, SettleMode,
 };
 
 #[cfg(feature = "transaction")]

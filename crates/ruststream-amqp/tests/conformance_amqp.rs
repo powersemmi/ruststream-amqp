@@ -22,10 +22,15 @@ use ruststream::conformance::harness::InProcessBroker;
 use ruststream::conformance::helpers::unique_subject;
 use ruststream::conformance::in_process::{self as in_process_checks, Refusal};
 use ruststream::conformance::lifecycle::Unsent;
+use ruststream::conformance::requests::{self, Requests, Responds, SendsRequests, SuiteNames};
 use ruststream::conformance::{capabilities, harness, lifecycle, message_shape, retry, settlement};
+use ruststream::runtime::{App, AppInfo, RustStream, ToRequester, subscriber};
 use ruststream::testing::Backlog;
 use ruststream::{Bytes, HeaderMap, Name};
-use ruststream_amqp::{AmqpAddress, AmqpBroker, AmqpPublishOptions, PARTITION_KEY_HEADER, Sasl};
+use ruststream_amqp::{
+    AmqpAddress, AmqpBroker, AmqpPublish, AmqpPublishOptions, AmqpRequest, PARTITION_KEY_HEADER,
+    Sasl,
+};
 
 use crate::live;
 
@@ -172,7 +177,7 @@ fn amqp_broker_describes_itself_without_credentials() {
 #[test]
 fn amqp_publish_policies_describe_themselves_without_credentials() {
     message_shape::publishes_without_credentials::<ruststream_amqp::ConnectedAmqpBroker, _>(
-        &ruststream_amqp::AmqpPublish,
+        &AmqpPublish,
         "hunter2",
     );
     #[cfg(feature = "transaction")]
@@ -389,5 +394,68 @@ async fn amqp_broker_passes_owned_transactions_suite() {
         |name| AmqpAddress::queue(name),
         |connected| connected.transactional_publisher(),
     ))
+    .await;
+}
+
+/// The in-process requester: what a sent request does between its sending and its response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn in_process_passes_requester_suite() {
+    Box::pin(capabilities::requester(
+        in_process,
+        |name| AmqpAddress::queue(name),
+        |connected| connected.requester(AmqpRequest::default()),
+        |connected| connected.publisher(),
+    ))
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn amqp_broker_passes_requester_suite() {
+    let Some(url) = test_url() else { return };
+    Box::pin(capabilities::requester(
+        || AmqpBroker::new(url.clone()),
+        |name| AmqpAddress::queue(name),
+        |connected| connected.requester(AmqpRequest::default()),
+        |connected| connected.publisher(),
+    ))
+    .await;
+}
+
+/// One handler sends requests and the other responds, in one app.
+// The suite hands the names over.
+#[allow(clippy::needless_pass_by_value)]
+fn requests_app(
+    url: &str,
+    names: SuiteNames,
+    requesting: SendsRequests,
+    responding: Responds,
+) -> impl App {
+    RustStream::new(AppInfo::new("requests", "0.0.0")).with_broker(AmqpBroker::new(url), |b| {
+        b.include(subscriber(AmqpAddress::queue(names.orders()), requesting).build())
+            .out(Requests, AmqpRequest::default())
+            .include(
+                subscriber(AmqpAddress::queue(names.requests()), responding)
+                    .reply()
+                    .to(names.unrouted().to_owned())
+                    .build(),
+            )
+            .out_reply(AmqpPublish)
+            .transform(ToRequester)
+    })
+}
+
+#[test]
+fn in_process_responds_to_requests() {
+    requests::in_process::<AmqpBroker, _, _>(|names, requesting, responding| {
+        requests_app(URL, names, requesting, responding)
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn amqp_broker_responds_to_requests() {
+    let Some(url) = test_url() else { return };
+    requests::live::<AmqpBroker, _, _>(|names, requesting, responding| {
+        requests_app(&url, names, requesting, responding)
+    })
     .await;
 }

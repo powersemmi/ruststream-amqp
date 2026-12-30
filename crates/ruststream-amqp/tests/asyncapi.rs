@@ -7,8 +7,10 @@
 
 #![cfg(feature = "asyncapi")]
 
+use ruststream::PublishPolicy;
 use ruststream::asyncapi::build_spec;
 use ruststream::runtime::{Outgoing, PublishContext};
+use ruststream_amqp::ConnectedAmqpBroker;
 use ruststream_amqp::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -183,4 +185,37 @@ fn the_documented_excerpt_is_what_a_deployment_gets() {
     let documented: Value = serde_json::from_str(include_str!("asyncapi_excerpt.json"))
         .expect("the documented excerpt is JSON");
     assert_eq!(shown, documented);
+}
+
+/// A request is posted the way a publish is, and its responder reads where to respond from the
+/// same property.
+#[test]
+fn the_request_policy_describes_what_the_publish_policy_does() {
+    let request = {
+        let policy = AmqpRequest::default();
+        (
+            format!(
+                "{:?}",
+                PublishPolicy::<ConnectedAmqpBroker>::channel_bindings(&policy, "a")
+            ),
+            format!(
+                "{:?}",
+                PublishPolicy::<ConnectedAmqpBroker>::operation_bindings(&policy, "a")
+            ),
+            PublishPolicy::<ConnectedAmqpBroker>::reply_address_location(&policy),
+        )
+    };
+    let publish = (
+        format!(
+            "{:?}",
+            PublishPolicy::<ConnectedAmqpBroker>::channel_bindings(&Publish, "a")
+        ),
+        format!(
+            "{:?}",
+            PublishPolicy::<ConnectedAmqpBroker>::operation_bindings(&Publish, "a")
+        ),
+        PublishPolicy::<ConnectedAmqpBroker>::reply_address_location(&Publish),
+    );
+
+    assert_eq!(request, publish);
 }
