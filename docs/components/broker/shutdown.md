@@ -14,6 +14,7 @@ Shutdown ends the subscriptions, the publisher links and the connection in turn;
 When shutdown begins, the runtime stops reading and waits for the handlers still running.
 The app's [`shutdown_timeout`](api:ruststream::runtime::RustStream::shutdown_timeout) bounds that wait; without it the runtime waits until every handler has finished.
 A publish returns once the broker has settled the message, so what the handlers published is on the broker by then, and nothing is left to send.
+A [request](../request-reply/index.md) still waiting for its response when the connection closes ends at once with its error.
 
 The broker then closes from the inside out: each subscription's session ends, the publishers' sender links detach, their shared session ends, and the connection closes.
 Each layer still has to carry the broker's answer to the layer inside it, which fixes the order.

@@ -21,7 +21,15 @@ It is the request's `correlation-id`, or its `message-id` when it has none, in t
 A Java or .NET requester often writes a UUID or a number and matches by that typed value, so the answer keeps the type rather than its text in the header map.
 A requester matches the answer by that id, and an answer without it never resolves the request, which then times out.
 
-A handler that answers through the reply position gets the same correlation from the `Correlate` transform: `.out_reply(Publish).transform(Correlate)`, with a `Ctx<ReplyCorrelation>` argument on the handler.
+The core's [`ToRequester`](api:ruststream::runtime::ToRequester) transform on `out_reply` answers a requester too.
+The type of the foreign `correlation-id` decides between it and the responder of the example.
+`ToRequester` sends the id back as text, which serves a requester that reads text, as this crate's [`AmqpRequester`](./index.md) does.
+The responder of the example keeps the id's AMQP type: a string, binary, a UUID or a number.
+A handler that answers through the reply position keeps the type with this crate's [`Correlate`](api:ruststream_amqp::Correlate) transform beside the core's: `.out_reply(Publish).transform(ToRequester).transform(Correlate)`, with a `Ctx<ReplyCorrelation>` argument on the handler.
+
+A failed answer through the reply position goes to the [`.error`](api:ruststream::runtime::After) continuation the handler registered with `ctx.after(HandlerOutcome::ack())`, or is logged, and the request is acknowledged: the handler has done its work.
+The responder of the example retries a failed answer instead, so its handler runs again.
+
 A message without `reply-to` is no request; the example drops it, which rejects the delivery.
 
 A requester that has gone takes its reply address with it.

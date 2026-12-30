@@ -5,16 +5,13 @@
 //! cargo run --example manual_guide_request_reply --features testing -- run
 //! ```
 
-// `RequestReply` is deprecated in the core and served by this crate.
-#![allow(deprecated)]
-
 use std::error::Error;
 use std::future::ready;
 use std::iter;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use ruststream::OutgoingMessage;
+use ruststream::runtime::RequestError;
 use ruststream::runtime::cli::run_main;
 use ruststream::schemars::JsonSchema;
 use ruststream_amqp::prelude::*;
@@ -25,9 +22,10 @@ use serde::{Deserialize, Serialize};
 mod live;
 
 // --8<-- [start:responder]
-/// What the orders service asks the pricing service.
-#[derive(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// What the orders service asks the pricing service, and the `Price` it is answered with.
+#[derive(Debug, PartialEq, Serialize, Deserialize, Outgoing, JsonSchema)]
 #[schemars(crate = "ruststream::schemars")]
+#[outgoing(name = "prices.quote", response = Price)]
 struct Ask {
     sku: String,
 }
@@ -179,11 +177,13 @@ impl OutSlot for Pricing {
     type Destination = Reads;
 }
 
+impl PublishedThrough<Pricing> for Ask {}
+
 struct PriceOrder;
 
 impl<Asks> Handle<Order, Priced, Outs<(Asks,)>> for PriceOrder
 where
-    Asks: OutEntry<Pricing, Wire: RequestReply>,
+    Asks: OutEntry<Pricing, Wire: Requester>,
 {
     async fn handle(
         &self,
@@ -191,21 +191,19 @@ where
         outs: &Outs<(Asks,)>,
         _ctx: &mut Context<'_>,
     ) -> Result<Priced, HandlerOutcome> {
-        let Ok(ask) = serde_json::to_vec(&Ask {
+        let ask = Ask {
             sku: order.sku.clone(),
-        }) else {
-            return Err(HandlerOutcome::drop());
         };
-        let request = OutgoingMessage::new("prices.quote", ask.as_slice());
-        let reply = match outs.get(Pricing).request(request, PRICING_TIMEOUT).await {
-            Ok(reply) => reply,
+        let price = match outs.get(Pricing).message(&ask).request().response().await {
+            Ok(price) => price,
+            Err(err @ RequestError::Decode(_)) => {
+                tracing::error!(order.id, %err, "the answer is no price, the order dropped");
+                return Err(HandlerOutcome::drop());
+            }
             Err(err) => {
                 tracing::warn!(order.id, %err, "no price, the order asks again later");
                 return Err(HandlerOutcome::retry_after(RETRY_DELAY));
             }
-        };
-        let Ok(price) = serde_json::from_slice::<Price>(reply.payload()) else {
-            return Err(HandlerOutcome::drop());
         };
         tracing::info!(order.id, price.cents, "order priced");
         Ok(Priced {
@@ -250,7 +248,7 @@ fn app() -> impl App {
                 .max_attempts(nonzero!(10u32))
                 .dead_letter("orders.dead")
                 .out_reply(Publish)
-                .out(Pricing, Publish)
+                .out(Pricing, Request::default().timeout(PRICING_TIMEOUT))
                 .include(subscriber(AmqpAddress::queue("orders.dead"), OnDeadLetter).build())
         },
     )

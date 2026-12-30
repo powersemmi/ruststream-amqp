@@ -2,7 +2,7 @@
 
 > `ruststream-amqp` is the AMQP 1.0 broker crate for RustStream, a Rust framework for services that subscribe to message brokers and publish to them. AMQP 1.0 is an ISO standard, so one crate over the `fe2o3-amqp` client serves ActiveMQ Artemis and Classic, RabbitMQ 4.x, Azure Service Bus and Event Hubs, Amazon MQ, Solace, Apache Qpid and IBM MQ.
 
-A subscription is the descriptor `AmqpAddress`: `AmqpAddress::queue` (competing consumers), `AmqpAddress::topic` (a copy each) or `AmqpAddress::raw` (an address sent as written), with the settings of its link; a bare `#[subscriber("orders")]` is a raw address. A handler's outcome is the delivery's disposition. A service imports `ruststream_amqp::prelude::*`, which offers the policies as `Publish` and, with the `transaction` feature, `TransactionalPublish`, along with the broker, its SASL profile and the capability trait `RequestReply`.
+A subscription is the descriptor `AmqpAddress`: `AmqpAddress::queue` (competing consumers), `AmqpAddress::topic` (a copy each) or `AmqpAddress::raw` (an address sent as written), with the settings of its link; a bare `#[subscriber("orders")]` is a raw address. A handler's outcome is the delivery's disposition. A service imports `ruststream_amqp::prelude::*`, which offers the policies as `Publish` and, with the `transaction` feature, `TransactionalPublish`, along with the broker, its SASL profile and the request policy as `Request`.
 
 This site holds the guides, one page per component and the architecture of the crate; the API reference is on docs.rs, and the framework itself is documented on the RustStream site.
 
@@ -13,7 +13,7 @@ This site holds the guides, one page per component and the architecture of the c
 - [Queues and topics](https://powersemmi.github.io/ruststream-amqp/latest/guides/queues-and-topics/): a work queue, a broadcast, a broadcast that waits for its reader, headers and other clients
 - [Acknowledgement and delivery guarantees](https://powersemmi.github.io/ruststream-amqp/latest/guides/acknowledgement/): the three dispositions, the attempt cap, at most once, link credit and batches
 - [Retries and dead letters](https://powersemmi.github.io/ruststream-amqp/latest/guides/retries/): a retry now or later, the cap, the dead-letter address and copies marked by a transform
-- [Requests and replies](https://powersemmi.github.io/ruststream-amqp/latest/guides/request-reply/): a request over a dynamic reply address, a responder, and a request nobody answers
+- [Requests and replies](https://powersemmi.github.io/ruststream-amqp/latest/guides/request-reply/): a typed request over a dynamic reply address, a responder, and a request nobody answers
 - [Publishing all or nothing](https://powersemmi.github.io/ruststream-amqp/latest/guides/transactions/): messages published from one handler together or not at all
 - [Testing an AMQP service](https://powersemmi.github.io/ruststream-amqp/latest/guides/testing/): `TestApp` on the production app with replies, delays and dead letters, and the same test against a broker
 - [Connecting to production](https://powersemmi.github.io/ruststream-amqp/latest/guides/production/): TLS, SASL credentials from the environment, the container id, shutdown and a test of the configuration
@@ -43,7 +43,7 @@ This site holds the guides, one page per component and the architecture of the c
 - [Publish](https://powersemmi.github.io/ruststream-amqp/latest/components/publishing/): `AmqpPublish`, `Publish` in the prelude, which fails a publish the broker does not accept
 - [Headers](https://powersemmi.github.io/ruststream-amqp/latest/components/publishing/headers/): the well-known headers in the `properties` section, the rest in `application-properties`
 - [Keys](https://powersemmi.github.io/ruststream-amqp/latest/components/publishing/keys/): the partition-key header as the AMQP `group-id`, for message groups
-- [Request-reply](https://powersemmi.github.io/ruststream-amqp/latest/components/request-reply/): `request` over the reply link of its connection, and `RequestTimeout`
+- [Request-reply](https://powersemmi.github.io/ruststream-amqp/latest/components/request-reply/): `AmqpRequest`, typed requests over the reply link of its connection, and how a request ends
 - [Responders](https://powersemmi.github.io/ruststream-amqp/latest/components/request-reply/responders/): a handler that answers on the `reply-to` address with the request's correlation in its own AMQP type
 - [Transactions](https://powersemmi.github.io/ruststream-amqp/latest/components/transactions/): `TransactionalPublish`, messages visible together on the commit, and a transaction per delivery under `workers(n)` (feature `transaction`)
 - [AMQP bindings](https://powersemmi.github.io/ruststream-amqp/latest/components/asyncapi/): the `amqp1` protocol and the `x-ruststream-amqp1` extension of the AsyncAPI document

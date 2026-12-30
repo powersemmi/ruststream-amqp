@@ -13,6 +13,7 @@ A send operation says how it posts: `confirmed` for `Publish`, `transactional` f
 
 The extension of a send operation has one field, `posting`, and the publish policy at its mount site decides it.
 [`Publish`](../publishing/index.md) posts `confirmed`: each transfer waits for the broker's outcome, and anything but `accepted` fails the publish.
+[`Request`](../request-reply/index.md) posts `confirmed` too.
 [`TransactionalPublish`](../transactions/index.md) posts `transactional`: the transfers carry a transaction and become visible at its commit.
 A [dead-letter](../settlement/dead-letters.md) destination has a send operation of its own, and it posts `confirmed`.
 

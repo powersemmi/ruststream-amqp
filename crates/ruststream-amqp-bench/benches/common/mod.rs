@@ -47,8 +47,6 @@
 // Each benchmark target compiles this module on its own and uses the part it needs; what another
 // target uses looks unused here.
 #![allow(dead_code)]
-// The queues are filled through `Publisher::publish`.
-#![allow(deprecated)]
 
 // The same refusal `paired.rs` makes: a benchmark measures what ships, and the framework's harness
 // feature changes the dispatch path.
@@ -68,10 +66,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gungraun::{Callgrind, Dhat, DhatMetric, EntryPoint, LibraryBenchmarkConfig};
+use ruststream::runtime::PublishExt;
 use ruststream::runtime::{
     AppInfo, BrokerScope, Identity, MountChain, MountRoutes, RunningApp, RustStream,
 };
-use ruststream::{Broker, ConnectedBroker, OutgoingMessage, Publisher};
+use ruststream::{Broker, ConnectedBroker, Outgoing, Serialized};
 use ruststream_amqp::AmqpBroker;
 use serde::Deserialize;
 use tokio::runtime::{Builder, Runtime};
@@ -287,6 +286,10 @@ where
     }
 }
 
+/// A body that fills a queue, published as its bytes.
+#[derive(Outgoing, Serialized)]
+struct Filler(Vec<u8>);
+
 /// Publishes `count` bodies on [`input`] through this crate's publisher, from a thread and a
 /// connection of its own, and returns once the broker has accepted every one of them.
 ///
@@ -297,7 +300,7 @@ fn fill(count: usize) {
         scope
             .spawn(|| {
                 let address = input();
-                let body = json_body();
+                let filler = Filler(json_body());
                 runtime().block_on(async {
                     let connected = AmqpBroker::new(url())
                         .container_id(format!("amqp-bench-code-fill-{}", stamp()))
@@ -307,7 +310,9 @@ fn fill(count: usize) {
                     let publisher = connected.publisher();
                     for _ in 0..count {
                         publisher
-                            .publish(OutgoingMessage::new(&address, &body), None)
+                            .message(&filler)
+                            .to(&address)
+                            .publish()
                             .await
                             .expect("the broker accepts the publish");
                     }

@@ -20,6 +20,7 @@ A sender link is attached to an address on its first publish and kept for the ne
 Each publish waits for the broker's outcome of the transfer.
 Publishes to one address overlap and keep the order in which they were started; each returns with its own outcome.
 An `accepted` outcome completes it; `rejected`, `released` or `modified` fails it with the address and the outcome, so a refusal never passes as sent.
+A publish that is dropped before it returns may still arrive, whatever its size, so repeating it may deliver it twice.
 
 On a broker that creates addresses on demand, as ActiveMQ Artemis does, a publish to an address nobody has read yet is kept only where the address is a queue already: start the reader first, or create the queue.
 [Dead letters](../settlement/dead-letters.md) get their queue from the connection.
