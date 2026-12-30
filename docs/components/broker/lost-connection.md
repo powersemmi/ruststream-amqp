@@ -18,7 +18,8 @@ By default the rest of the service runs on: the [health probe](api:ruststream::r
 A publish waiting for the broker's outcome returns [`AmqpError::Publish`](api:ruststream_amqp::AmqpError::Publish) with the client's reason as its source.
 The message may have reached the broker, so sending it again can deliver it twice.
 A [transaction](../transactions/index.md) step waiting for the broker returns an error too.
-A later publish, transaction or [request](../request-reply/index.md) returns an error that says the connection is gone.
+A [request](../request-reply/index.md) waiting for its response ends at once with its error, and it may have been carried out.
+A later publish, transaction or request returns an error that says the connection is gone.
 A service that only publishes learns of the loss from these errors.
 
 ## A session the broker ends

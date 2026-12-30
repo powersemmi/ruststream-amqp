@@ -66,18 +66,21 @@ import TabItem from '@theme/TabItem';
 </Tabs>
 
 `price_order` 读取订单，并在 `prices.quote` 上询问每个订单的价格。
-`Pricing` 槽位的约束是 `Out<impl RequestReply, _>`：函数体声明它需要请求-响应，而不指明 Broker。
-应用把这个槽位与普通的 `Publish` 策略配对，该策略的发布者 [`AmqpPublisher`](../components/publishing/index.md) 支持请求-响应。
-[`request`](../components/request-reply/index.md) 在 `reply-to` 中给出一个私有的回复地址。同一连接的所有请求共用这一个地址，它一直保留到服务关闭。
-`request` 发布问题，设置好 `reply-to` 和 `correlation-id`，并以第一个相符的答复完成。
+`Pricing` 槽位的约束是 `Out<impl Requester, _>`：函数体声明它需要请求-响应，而不指明 Broker。
+应用把这个槽位与 [`Request`](../components/request-reply/index.md) 策略配对，每个请求的时限由 `PRICING_TIMEOUT` 设定。
+`Ask` 在 `#[outgoing(name = "prices.quote", response = Price)]` 中指明地址和响应类型，因此函数体用 `.message(&ask).request().response()` 发送它，并得到一个 `Price`。
+请求在 `reply-to` 中带着一个私有的回复地址（同一连接的所有请求共用），并带着一个新的 `correlation-id`。第一个带有该 id 的响应使请求完成。
 ActiveMQ Artemis 和 RabbitMQ 用临时队列支撑这个地址。
 RabbitMQ 从 4.1 起提供这样的地址，而且要求用户有创建队列的权限。
 RabbitMQ 4.0 不提供回复地址，请求返回 `AmqpError::Attach`。
-问题是一条原始消息，所以函数体自己编码问题并解码答复，这里用的是 `serde_json`。
 价格得知后，订单的回复 `Priced` 随即发出。
 
-无人应答的请求在超时（这里是两秒）后返回 [`AmqpError::RequestTimeout`](../components/broker/errors.md) 错误。
-30 秒后，[`retry_after`](../components/settlement/retry-after.md) 让订单回来，再询问一次。
+这里的请求等待两秒，不设置时为 10 秒；时间从发送开始计算。
+在发出之前就超时的请求永远不会到达。
+出现 `RequestError::Failed` 或 `RequestError::TimedOut` 之后，请求可能已经被执行，因此再问一次就可能问了两次。
+询问两次价格没有任何影响，所以遇到这些错误中的任何一种，`price_order` 都会再问一次：[`retry_after`](../components/settlement/retry-after.md) 在 30 秒后让订单回来。
+会在对方执行操作的请求，只有在执行两次无害时才能安全地重复。
+无法解码的答复使订单被丢弃，因为再问一次得到的还是同样的内容。
 延迟副本在进程内存中等待，因此进程若在这段暂停中崩溃，丢失的是这次重试。
 被拒绝的原始消息仍在 Broker 放置它的地方，ActiveMQ Artemis 默认放在 `DLQ`。
 
@@ -102,9 +105,10 @@ RabbitMQ 4.0 不提供回复地址，请求返回 `AmqpError::Attach`。
 </TabItem>
 </Tabs>
 
-两个槽位都使用普通的 `Publish` 策略：一个发布答复，另一个提出问题。
+`Answers` 槽位使用普通的 `Publish` 策略，它发送不期待响应的消息。
+`Pricing` 槽位使用 `Request`。
 发起对话的请求没有要回复的投递。
-它从启动钩子中运行，钩子是挂载链上写在 `include` 之前的一步：`b.after_startup(Publish, ..).include(..)`，在交给钩子的发布者上调用 `request`。
+它从启动钩子中运行，钩子是挂载链上写在 `include` 之前的一步：`b.after_startup(Request::default(), ..).include(..)`，在交给钩子的请求方上调用 `.request()`。
 
 示例文件中的测试在一个进程内应用中运行这两半。
 进程内 Broker 把请求路由到应用自己的应答方，按关联 id 匹配答复，并让沉默的应答方超时。

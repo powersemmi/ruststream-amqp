@@ -25,7 +25,8 @@ The client's error behind it is its `source`, so the `fe2o3-amqp` types stay out
 | `UnsupportedHeader` | a [header](../publishing/headers.md) that rides the `properties` section has a value its property cannot hold: `reply-to` or the partition key that is not UTF-8, a `content-type` that is not ASCII; the message is not sent |
 | `Receive` | the connection failed while a subscription received, or the reply link of a waiting [request](../request-reply/index.md) ended |
 | `UnsupportedBody` | a delivery's body is an AMQP value that is neither binary nor a string, or a sequence; the delivery is rejected, and the runtime logs the error |
-| `RequestTimeout` | a [request](../request-reply/index.md) had no reply within its timeout |
+| `RequestTimeout` | a [request](../request-reply/index.md) was not sent within its time, so it never arrives. The deprecated `request(msg, timeout)` also returns it for a request that had no reply in time, and that one may have been carried out |
+| `InvalidRequest` | a request sets its own `correlation-id` or `reply-to`; it is not sent |
 | `NotConnected` | a publisher, a subscription or a transaction was used before the connect or after the [shutdown](./shutdown.md) |
 | `InvalidAddress` | a subscription's address is empty |
 | `Transaction` | a [transaction](../transactions/index.md) step was called in a state that cannot serve it, was refused by the broker, or was cut off by the end of the connection or its session (`transaction` feature) |

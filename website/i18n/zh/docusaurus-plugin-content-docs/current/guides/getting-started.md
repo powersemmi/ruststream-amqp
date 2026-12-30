@@ -131,7 +131,7 @@ cargo test
 | `accept`、`modify`、`reject` | 处理器的结果：`ack`、`retry`、`drop`（[确认与投递保证](acknowledgement.md)） |
 | `auto_accept(true)` | [`SettleMode::AtMostOnce`](../components/settlement/settle.md) |
 | `Sender::attach` 和 `send` | 回复或 `Out` 参数，经由 [`Publish`](../components/publishing/index.md) 策略发送 |
-| 用于接收回复的动态接收者 | [`request`](../components/request-reply/index.md)（[请求与回复](request-reply.md)） |
+| 用于接收回复的动态接收者 | [`.request()`](../components/request-reply/index.md)（[请求与回复](request-reply.md)） |
 | `Controller` 和 `Transaction::declare` | [`TransactionalPublish`](../components/transactions/index.md)（[全有或全无的发布](transactions.md)） |
 
 通过 AMQP 0.9.1 与 RabbitMQ 通信的服务应改用 [ruststream-lapin](https://powersemmi.github.io/ruststream-lapin/)：两种协议共用端口和 `amqp://` 协议名，但它们是不同的协议。

@@ -7,9 +7,6 @@
 //! cargo run --example amqp_subscriptions_credit -- run
 //! ```
 
-// The example publishes through `Publisher::publish`.
-#![allow(deprecated)]
-
 use ruststream_amqp::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -44,13 +41,15 @@ mod tests {
     use futures::{Stream, StreamExt};
     use ruststream::Settle;
     use ruststream::testing::TestApp;
-    use ruststream::{
-        Broker, ConnectedBroker, IncomingMessage, OutgoingMessage, Publisher, Subscriber,
-    };
+    use ruststream::{Broker, ConnectedBroker, IncomingMessage, Subscriber};
     use ruststream_amqp::AmqpMessage;
     use ruststream_amqp::prelude::*;
 
     use super::{Invoice, app};
+
+    /// A message of the queue the test fills itself, as its bytes.
+    #[derive(Outgoing, Serialized)]
+    struct Numbered(Vec<u8>);
 
     #[tokio::test]
     async fn the_credit_leaves_the_handler_as_it_is() -> Result<(), Box<dyn Error>> {
@@ -137,10 +136,9 @@ mod tests {
         let publisher = connected.publisher();
         for id in 0..12_u8 {
             publisher
-                .publish(
-                    OutgoingMessage::new(&address, format!("{id}").as_bytes()),
-                    None,
-                )
+                .message(&Numbered(format!("{id}").into_bytes()))
+                .to(&address)
+                .publish()
                 .await
                 .expect("the publish is accepted");
         }
