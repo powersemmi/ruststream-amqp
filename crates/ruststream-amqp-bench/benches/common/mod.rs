@@ -47,6 +47,8 @@
 // Each benchmark target compiles this module on its own and uses the part it needs; what another
 // target uses looks unused here.
 #![allow(dead_code)]
+// The queues are filled through `Publisher::publish`.
+#![allow(deprecated)]
 
 // The same refusal `paired.rs` makes: a benchmark measures what ships, and the framework's harness
 // feature changes the dispatch path.
