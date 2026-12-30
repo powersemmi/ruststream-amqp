@@ -9,7 +9,9 @@ use std::future::ready;
 use std::sync::Arc;
 
 use fe2o3_amqp::transaction::TransactionPosting;
-use ruststream::{OutgoingFor, OwnedTransactions, PublishOutcome, Take, Transaction};
+use ruststream::{
+    FromFramework, OutgoingFor, OwnedTransactions, PublishOutcome, Take, Transaction,
+};
 use tracing::warn;
 
 use super::{AmqpTxnPublisher, Declaration, Transport, declare, post_failure};
@@ -176,10 +178,11 @@ impl Transaction for AmqpTransaction {
     /// and an abort.
     ///
     /// A refusal before the client takes the message hands it back, as on the publisher.
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &mut self,
         msg: OutgoingFor<'msg, Take>,
         _options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, AmqpError, Take> {
         let open = self
             .open

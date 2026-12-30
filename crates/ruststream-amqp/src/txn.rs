@@ -28,7 +28,8 @@ use fe2o3_amqp::transaction::{
 #[cfg(feature = "asyncapi")]
 use ruststream::asyncapi::Bindings;
 use ruststream::{
-    OutgoingFor, PairError, PublishOutcome, PublishPolicy, Publisher, Take, TransactionalPublisher,
+    FromFramework, OutgoingFor, PairError, PublishOutcome, PublishPolicy, Publisher, Take,
+    TransactionalPublisher,
 };
 
 #[cfg(feature = "asyncapi")]
@@ -214,10 +215,11 @@ impl Publisher for AmqpTxnPublisher {
     /// A refusal before the client takes the message hands it back, as on [`AmqpPublisher`].
     ///
     /// [`AmqpPublisher`]: crate::AmqpPublisher
-    async fn publish<'msg>(
+    async fn send<'msg>(
         &self,
         msg: OutgoingFor<'msg, Take>,
         _options: Option<&Self::Options>,
+        _by: FromFramework,
     ) -> PublishOutcome<'msg, AmqpError, Take> {
         let live = match &*self.transport {
             Transport::Amqp(live) => live,
