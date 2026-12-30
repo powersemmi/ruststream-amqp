@@ -2,8 +2,10 @@
 //! own, owned by one task that hands each answer to the request with its correlation id.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use bytes::Bytes;
 use fe2o3_amqp::connection::ConnectionHandle;
 use fe2o3_amqp::link::{ReceiverAttachError, RecvError, SessionStopReason};
 use fe2o3_amqp::session::{BeginError, SessionHandle};
@@ -11,6 +13,7 @@ use fe2o3_amqp::{Receiver, Session};
 use fe2o3_amqp_types::definitions::SenderSettleMode;
 use fe2o3_amqp_types::messaging::{Body, Message, Source, TerminusExpiryPolicy};
 use fe2o3_amqp_types::primitives::{Symbol, Value};
+use ruststream::HeaderMap;
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 use tokio::task::JoinSet;
@@ -60,10 +63,33 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The requests that wait on a link.
+#[derive(Default)]
+struct Waiting {
+    /// Each request, by the correlation id generated for it.
+    by_id: HashMap<String, Waiter>,
+    /// The correlation id of the request that owns a `message-id` of its caller's: a responder may
+    /// correlate its response by either. The first request with an id owns it.
+    by_message_id: HashMap<Bytes, String>,
+}
+
+impl Waiting {
+    /// Takes the request the response with `headers` answers.
+    fn claim(&mut self, headers: &HeaderMap) -> Option<Waiter> {
+        let generated = headers
+            .correlation_id()
+            .and_then(|id| self.by_id.remove(id));
+        if generated.is_some() || self.by_message_id.is_empty() {
+            return generated;
+        }
+        let owner = self.by_message_id.get(headers.get("correlation-id")?)?;
+        self.by_id.remove(owner)
+    }
+}
+
 /// What a link's requests find it in.
 enum State {
-    /// Each request that waits, by its correlation id.
-    Open(HashMap<String, Waiter>),
+    Open(Waiting),
     Over(Arc<Cause>),
 }
 
@@ -75,25 +101,36 @@ pub(crate) struct ReplyLink {
     stop: Notify,
 }
 
-/// Takes the request's entry away when the request is over, answered or not.
-pub(crate) struct Registration<'a> {
-    link: &'a ReplyLink,
-    id: &'a str,
+/// Takes the request's entries away when the request is over, answered or not.
+pub(crate) struct Registration {
+    link: Arc<ReplyLink>,
+    id: String,
+    /// The `message-id` this request owns.
+    message_id: Option<Bytes>,
 }
 
-impl Drop for Registration<'_> {
+impl Drop for Registration {
     fn drop(&mut self) {
         if let State::Open(waiting) = &mut *lock(&self.link.state) {
-            waiting.remove(self.id);
+            waiting.by_id.remove(&self.id);
+            if let Some(message_id) = &self.message_id {
+                waiting.by_message_id.remove(message_id);
+            }
         }
     }
+}
+
+/// The connection is shutting down, as a request that waits on its link reports it.
+#[cfg(feature = "testing")]
+pub(crate) fn shut_down() -> AmqpError {
+    ReplyLink::failed(Arc::new(Cause::Shutdown))
 }
 
 impl ReplyLink {
     fn new() -> Self {
         Self {
             address: watch::Sender::new(None),
-            state: Mutex::new(State::Open(HashMap::new())),
+            state: Mutex::new(State::Open(Waiting::default())),
             stop: Notify::new(),
         }
     }
@@ -140,21 +177,39 @@ impl ReplyLink {
         Self::failed(self.cause().unwrap_or_else(|| Arc::new(Cause::Shutdown)))
     }
 
-    /// Has the answer to `id` handed to the returned receiver, until the registration is dropped;
-    /// `None` once the link is over. The receiver fails when the link ends.
-    pub(crate) fn register<'a>(
-        &'a self,
-        id: &'a str,
+    /// Has the answer to `id`, or to the caller's `message_id` if this request is the first with
+    /// it, handed to the returned receiver until the registration is dropped; `None` once the link
+    /// is over. The receiver fails when the link ends.
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        id: String,
+        message_id: Option<Bytes>,
     ) -> Option<(
         oneshot::Receiver<Result<AmqpMessage, AmqpError>>,
-        Registration<'a>,
+        Registration,
     )> {
         let (answer, waiting_for) = oneshot::channel();
-        match &mut *lock(&self.state) {
-            State::Open(waiting) => waiting.insert(id.to_owned(), answer),
+        let message_id = match &mut *lock(&self.state) {
+            State::Open(waiting) => {
+                waiting.by_id.insert(id.clone(), answer);
+                message_id.filter(|message_id| {
+                    match waiting.by_message_id.entry(message_id.clone()) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(id.clone());
+                            true
+                        }
+                        Entry::Occupied(_) => false,
+                    }
+                })
+            }
             State::Over(_) => return None,
         };
-        Some((waiting_for, Registration { link: self, id }))
+        let registration = Registration {
+            link: Arc::clone(self),
+            id,
+            message_id,
+        };
+        Some((waiting_for, registration))
     }
 
     /// Ends the link: every request that waits on it fails with `cause` at once. The first cause
@@ -172,7 +227,7 @@ impl ReplyLink {
             }
         };
         if let Some((waiting, cause)) = waiting {
-            for waiter in waiting.into_values() {
+            for waiter in waiting.by_id.into_values() {
                 drop(waiter.send(Err(Self::failed(Arc::clone(&cause)))));
             }
         }
@@ -180,11 +235,11 @@ impl ReplyLink {
         self.address.send_modify(|_| {});
     }
 
-    /// Hands an answer to the request with its correlation id.
+    /// Hands an answer to the request it correlates with.
     fn hand_over(&self, message: Message<Body<Value>>) {
         let (headers, reply_id) = read_amqp(&message);
         let waiter = match &mut *lock(&self.state) {
-            State::Open(waiting) => headers.correlation_id().and_then(|id| waiting.remove(id)),
+            State::Open(waiting) => waiting.claim(&headers),
             State::Over(_) => None,
         };
         let Some(waiter) = waiter else {
@@ -360,7 +415,7 @@ mod tests {
 
     fn waiting(link: &ReplyLink) -> usize {
         match &*lock(&link.state) {
-            State::Open(waiting) => waiting.len(),
+            State::Open(waiting) => waiting.by_id.len() + waiting.by_message_id.len(),
             State::Over(_) => panic!("the link is open"),
         }
     }
@@ -378,14 +433,37 @@ mod tests {
 
     #[test]
     fn a_dropped_request_leaves_no_entry() {
-        let link = ReplyLink::new();
-        let first = link.register("first").expect("the link is open");
-        let second = link.register("second").expect("the link is open");
+        let link = Arc::new(ReplyLink::new());
+        let first = link
+            .register("first".to_owned(), None)
+            .expect("the link is open");
+        let second = link
+            .register("second".to_owned(), None)
+            .expect("the link is open");
         assert_eq!(waiting(&link), 2);
 
         drop(first);
         assert_eq!(waiting(&link), 1);
         drop(second);
+        assert_eq!(waiting(&link), 0);
+    }
+
+    #[test]
+    fn a_message_id_leaves_with_the_request_that_owns_it() {
+        let link = Arc::new(ReplyLink::new());
+        let id = || Some(Bytes::from_static(b"order-42"));
+        let first = link
+            .register("first".to_owned(), id())
+            .expect("the link is open");
+        let second = link
+            .register("second".to_owned(), id())
+            .expect("the link is open");
+        // Two requests and one owned id.
+        assert_eq!(waiting(&link), 3);
+
+        drop(second);
+        assert_eq!(waiting(&link), 2);
+        drop(first);
         assert_eq!(waiting(&link), 0);
     }
 }

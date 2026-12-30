@@ -4,33 +4,46 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fe2o3_amqp_types::messaging::Properties;
-use ruststream::{IncomingMessage, OutgoingFor, Take};
+use ruststream::{Bytes, IncomingMessage, OutgoingFor, Take};
 
 use super::bus::Bus;
 use super::deliveries::Settlement;
+use super::router::{DeliveryReceiver, SubscriptionId};
 use super::{delivered, ensure_node};
 use crate::address::Routing;
 use crate::error::AmqpError;
-use crate::message::{AmqpMessage, Refused, to_amqp_message};
+use crate::message::{AmqpMessage, Refused, message_id_bytes, to_amqp_message};
+use crate::reply_link::shut_down;
 
 /// One request and its correlated reply, the way the live publisher performs it.
 ///
-/// The transport mints the private reply address the request advertises, which is the peer's job
-/// on a server (a dynamic terminus), and the request overwrites `reply-to` and `correlation-id` as
-/// the live one does, with `message-id` carrying the correlation id as well unless the caller set
-/// one. A reply carrying another correlation id is discarded and the wait continues, so a late
-/// answer to an earlier request cannot resolve this one.
-///
 /// # Errors
 ///
-/// Returns [`AmqpError::NotConnected`] once the connection has shut down,
-/// [`AmqpError::PublishNotAccepted`] for a request to the empty address, and
-/// [`AmqpError::RequestTimeout`] when no correlated reply arrives within `timeout`.
+/// Returns what [`send`] returns, [`AmqpError::Receive`] when the connection shuts down under the
+/// wait, and [`AmqpError::RequestTimeout`] when no correlated reply arrives within `timeout`.
 pub(crate) async fn request(
     bus: &Arc<Bus>,
     msg: OutgoingFor<'_, Take>,
     timeout: Duration,
 ) -> Result<AmqpMessage, AmqpError> {
+    let mut sent = send(bus, msg)?;
+    tokio::time::timeout(timeout, sent.answer())
+        .await
+        .unwrap_or(Err(AmqpError::RequestTimeout))
+}
+
+/// Sends `msg` as a request.
+///
+/// The transport mints the private reply address the request advertises, which is the peer's job
+/// on a server (a dynamic terminus), and the request overwrites `reply-to` and `correlation-id` as
+/// the live one does, with `message-id` carrying the correlation id as well unless the caller set
+/// one.
+///
+/// # Errors
+///
+/// Returns [`AmqpError::NotConnected`] once the connection has shut down and
+/// [`AmqpError::PublishNotAccepted`] for a request to the empty address.
+pub(crate) fn send(bus: &Arc<Bus>, msg: OutgoingFor<'_, Take>) -> Result<Sent, AmqpError> {
     bus.ensure_live()?;
     let address = msg.name();
     ensure_node(address)?;
@@ -40,6 +53,7 @@ pub(crate) async fn request(
     let properties = message.properties.get_or_insert_with(Properties::default);
     properties.reply_to = Some(reply_to.clone());
     properties.correlation_id = Some(correlation_id.clone().into());
+    let callers_id = properties.message_id.as_ref().map(message_id_bytes);
     properties
         .message_id
         .get_or_insert_with(|| correlation_id.clone().into());
@@ -48,39 +62,73 @@ pub(crate) async fn request(
     let delivery = delivered(message);
 
     // The private reply address carries one consumer, this request.
-    let (id, mut replies) = bus.subscribe(reply_to, Routing::Anycast)?;
-    if let Err(err) = bus.route(address, &delivery) {
-        bus.unsubscribe(id, Vec::new());
-        return Err(err);
-    }
+    let (id, replies) = bus.subscribe(reply_to, Routing::Anycast)?;
+    let sent = Sent {
+        bus: Arc::clone(bus),
+        id,
+        replies,
+        correlation_id,
+        message_id: callers_id.filter(|message_id| bus.own_message_id(message_id)),
+    };
+    bus.route(address, &delivery)?;
+    Ok(sent)
+}
 
-    let reply = tokio::time::timeout(timeout, async {
+/// A request that is sent: its private reply address, until it is dropped.
+pub(crate) struct Sent {
+    bus: Arc<Bus>,
+    id: SubscriptionId,
+    replies: DeliveryReceiver,
+    correlation_id: String,
+    /// The `message-id` of the caller's this request owns.
+    message_id: Option<Bytes>,
+}
+
+impl Sent {
+    /// The correlated reply. One correlated with another request is discarded and the wait goes
+    /// on, so a late answer to an earlier request cannot resolve this one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AmqpError::Receive`] once the connection has shut down.
+    pub(crate) async fn answer(&mut self) -> Result<AmqpMessage, AmqpError> {
         loop {
-            let delivery = replies.recv().await?;
+            let Some(delivery) = self.replies.recv().await else {
+                return Err(shut_down());
+            };
             // Every delivery becomes a message before it is judged, so a discarded one still
             // releases its place in the harness's in-flight count when it drops.
             let reply = AmqpMessage::settled(delivery.into_read(), None)
-                .settling(Settlement::settled(Arc::clone(bus)));
-            if reply.headers().correlation_id() == Some(correlation_id.as_str()) {
-                return Some(reply);
+                .settling(Settlement::settled(Arc::clone(&self.bus)));
+            let headers = reply.headers();
+            if headers.correlation_id() == Some(self.correlation_id.as_str())
+                || self
+                    .message_id
+                    .as_deref()
+                    .is_some_and(|id| headers.get("correlation-id") == Some(id))
+            {
+                return Ok(reply);
             }
         }
-    })
-    .await
-    .ok()
-    .flatten();
-
-    // Detaching the reply link: the address stops taking anything once the exchange is over, and
-    // whatever raced the deadline into the channel is released through the same kind of message.
-    bus.unsubscribe(id, Vec::new());
-    while let Ok(delivery) = replies.try_recv() {
-        drop(
-            AmqpMessage::settled(delivery.into_read(), None)
-                .settling(Settlement::settled(Arc::clone(bus))),
-        );
     }
+}
 
-    reply.ok_or(AmqpError::RequestTimeout)
+impl Drop for Sent {
+    fn drop(&mut self) {
+        // Detaching the reply link: the address stops taking anything once the exchange is over,
+        // and whatever raced the end into the channel is released through the same kind of
+        // message.
+        self.bus.unsubscribe(self.id, Vec::new());
+        while let Ok(delivery) = self.replies.try_recv() {
+            drop(
+                AmqpMessage::settled(delivery.into_read(), None)
+                    .settling(Settlement::settled(Arc::clone(&self.bus))),
+            );
+        }
+        if let Some(message_id) = &self.message_id {
+            self.bus.disown_message_id(message_id);
+        }
+    }
 }
 
 #[cfg(test)]
