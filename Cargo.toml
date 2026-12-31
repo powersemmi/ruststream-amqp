@@ -17,7 +17,7 @@ authors = ["RustStream contributors"]
 ruststream-amqp = { path = "crates/ruststream-amqp" }
 
 # The client runs on tokio, so every build names the core's tokio runner.
-ruststream = { version = "0.8.1", default-features = false, features = ["tokio"] }
+ruststream = { version = "0.8.2", default-features = false, features = ["tokio"] }
 
 # The two move together: the client's public API is written in the types crate, so a version of
 # `fe2o3-amqp-types` the client was not built against gives every message and terminus type a

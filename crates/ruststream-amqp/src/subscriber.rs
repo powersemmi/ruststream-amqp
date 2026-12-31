@@ -128,6 +128,7 @@ impl AmqpSubscriber {
 impl Subscriber for AmqpSubscriber {
     type Message = AmqpMessage;
     type Error = AmqpError;
+    const DELIVERS_BATCHES: bool = true;
 
     fn stream(&mut self) -> impl Stream<Item = Result<AmqpMessage, AmqpError>> + '_ {
         self.deliveries.stream()
